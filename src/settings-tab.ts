@@ -1,0 +1,283 @@
+import { App, PluginSettingTab, Setting, TextComponent } from 'obsidian';
+import type KoodoSyncPlugin from './main';
+import { detectKoodoDir } from './bridge';
+import type { LanguageSetting } from './i18n';
+import {
+  DEFAULT_TAG_PRESETS,
+  clonePresets,
+  koodoDirLooksValid,
+  normalizeKoodoDir,
+  parseTagPresets,
+} from './settings-data';
+
+const CALIBRE_DOWNLOAD_URL = 'https://calibre-ebook.com/download';
+
+export class KoodoSyncSettingTab extends PluginSettingTab {
+  plugin: KoodoSyncPlugin;
+
+  constructor(app: App, plugin: KoodoSyncPlugin) {
+    super(app, plugin);
+    this.plugin = plugin;
+  }
+
+  display(): void {
+    const { containerEl } = this;
+    containerEl.empty();
+    const plugin = this.plugin;
+    const t = (key: Parameters<KoodoSyncPlugin['t']>[0], params?: Record<string, string | number>) =>
+      plugin.t(key, params);
+    const s = plugin.settings;
+
+    // ------------------------------------------------------------ 语言
+    new Setting(containerEl).setName(t('settings.language.heading')).setHeading();
+    new Setting(containerEl)
+      .setName(t('settings.language.name'))
+      .setDesc(t('settings.language.desc'))
+      .addDropdown((dd) => {
+        dd.addOption('auto', t('settings.language.auto'));
+        dd.addOption('zh-cn', t('settings.language.zh'));
+        dd.addOption('en', t('settings.language.en'));
+        dd.setValue(s.language);
+        dd.onChange(async (v) => {
+          s.language = v as LanguageSetting;
+          await plugin.saveSettings();
+          plugin.refreshLocale();
+          this.display();
+        });
+      });
+
+    // ------------------------------------------------------------ 外部工具：Calibre
+    new Setting(containerEl).setName(t('settings.tools.heading')).setHeading();
+
+    let calibreText: TextComponent | null = null;
+    const calibreSetting = new Setting(containerEl)
+      .setName(t('settings.calibre.name'))
+      .setDesc(t('settings.calibre.desc'))
+      .addText((text) => {
+        calibreText = text;
+        text.setPlaceholder(t('settings.calibre.placeholder')).setValue(s.calibrePath);
+        text.onChange(async (v) => {
+          s.calibrePath = v.trim();
+          await plugin.saveSettings();
+          plugin.bridge.forgetCalibre();
+          void this.refreshCalibreStatus(calibreStatus);
+        });
+      })
+      .addButton((btn) => {
+        btn.setButtonText(t('settings.detect')).onClick(() => {
+          void (async () => {
+            const info = await plugin.bridge.findCalibre(true);
+            if (info) {
+              s.calibrePath = info.exe;
+              await plugin.saveSettings();
+              calibreText?.setValue(info.exe);
+            }
+            await this.refreshCalibreStatus(calibreStatus);
+          })();
+        });
+      })
+      .addButton((btn) => {
+        btn.setButtonText(t('settings.calibre.download')).onClick(() => {
+          window.open(CALIBRE_DOWNLOAD_URL, '_blank');
+        });
+      });
+    void calibreSetting;
+    const calibreStatus = containerEl.createDiv({ cls: 'koodo-setting-status' });
+    const calibreHint = containerEl.createDiv({ cls: 'koodo-setting-hint' });
+    calibreHint.setText(t('settings.calibre.downloadHint'));
+    void this.refreshCalibreStatus(calibreStatus);
+
+    // ------------------------------------------------------------ Koodo 数据目录
+    new Setting(containerEl).setName(t('settings.koodo.heading')).setHeading();
+
+    let koodoText: TextComponent | null = null;
+    const koodoStatus = containerEl.createDiv({ cls: 'koodo-setting-status' });
+    const updateKoodoStatus = (): void => {
+      const dir = normalizeKoodoDir(s.koodoDir);
+      if (koodoDirLooksValid(dir)) {
+        koodoStatus.setText(t('settings.koodo.found', { path: dir }));
+        koodoStatus.removeClass('mod-warning');
+      } else {
+        koodoStatus.setText(t('settings.koodo.notFound'));
+        koodoStatus.addClass('mod-warning');
+      }
+    };
+    // 设置项本体放在状态行下面，所以状态行先创建、稍后再追加？Obsidian 按 DOM 顺序显示，这里把状态行挪到设置项之后
+    koodoStatus.remove();
+    new Setting(containerEl)
+      .setName(t('settings.koodo.dir.name'))
+      .setDesc(t('settings.koodo.dir.desc'))
+      .addText((text) => {
+        koodoText = text;
+        text.setPlaceholder(t('settings.koodo.dir.placeholder')).setValue(s.koodoDir);
+        text.onChange(async (v) => {
+          s.koodoDir = normalizeKoodoDir(v);
+          await plugin.saveSettings();
+          updateKoodoStatus();
+        });
+      })
+      .addButton((btn) => {
+        btn.setButtonText(t('settings.detect')).onClick(async () => {
+          const found = detectKoodoDir(s.koodoDir);
+          if (found) {
+            s.koodoDir = found;
+            await plugin.saveSettings();
+            koodoText?.setValue(found);
+          }
+          updateKoodoStatus();
+        });
+      });
+    containerEl.appendChild(koodoStatus);
+    updateKoodoStatus();
+
+    // ------------------------------------------------------------ 输出
+    new Setting(containerEl).setName(t('settings.output.heading')).setHeading();
+
+    new Setting(containerEl)
+      .setName(t('settings.output.dir.name'))
+      .setDesc(t('settings.output.dir.desc'))
+      .addText((text) => {
+        text
+          .setPlaceholder('Learning/A.Books Contect&Notes')
+          .setValue(s.outDir)
+          .onChange(async (v) => {
+            const val = v.trim();
+            if (!val) return;
+            s.outDir = val;
+            await plugin.saveSettings();
+          });
+      });
+
+    new Setting(containerEl)
+      .setName(t('settings.depth.name'))
+      .setDesc(t('settings.depth.desc'))
+      .addDropdown((dd) => {
+        for (let i = 1; i <= 6; i++) dd.addOption(String(i), String(i));
+        dd.setValue(String(s.depth));
+        dd.onChange(async (v) => {
+          const n = parseInt(v, 10);
+          s.depth = Number.isFinite(n) ? Math.max(1, Math.min(6, n)) : 1;
+          await plugin.saveSettings();
+        });
+      });
+
+    new Setting(containerEl)
+      .setName(t('settings.preset.name'))
+      .setDesc(t('settings.preset.desc'))
+      .addDropdown((dd) => {
+        for (const name of Object.keys(s.tagPresets)) dd.addOption(name, name);
+        dd.setValue(s.tagPreset);
+        dd.onChange(async (v) => {
+          s.tagPreset = v;
+          await plugin.saveSettings();
+        });
+      });
+
+    const presetStatus = containerEl.createDiv({ cls: 'koodo-setting-status' });
+    const presetSetting = new Setting(containerEl)
+      .setName(t('settings.presetsJson.name'))
+      .setDesc(t('settings.presetsJson.desc'))
+      .addTextArea((ta) => {
+        ta.setValue(JSON.stringify(s.tagPresets, null, 2));
+        ta.inputEl.rows = 12;
+        ta.inputEl.spellcheck = false;
+        ta.inputEl.addClass('koodo-presets-json');
+        ta.onChange(async (v) => {
+          const parsed = parseTagPresets(v);
+          if (!parsed) {
+            presetStatus.setText(t('settings.presetsJson.invalid'));
+            presetStatus.addClass('mod-warning');
+            return;
+          }
+          presetStatus.setText('');
+          presetStatus.removeClass('mod-warning');
+          s.tagPresets = parsed;
+          if (!s.tagPreset || !parsed[s.tagPreset]) s.tagPreset = Object.keys(parsed)[0];
+          await plugin.saveSettings();
+        });
+      })
+      .addButton((btn) => {
+        btn.setButtonText(t('settings.presetsJson.reset')).onClick(async () => {
+          s.tagPresets = clonePresets(DEFAULT_TAG_PRESETS);
+          if (!s.tagPresets[s.tagPreset]) s.tagPreset = 'semantic';
+          await plugin.saveSettings();
+          this.display();
+        });
+      });
+    presetSetting.setClass('koodo-setting-presets');
+    // 状态提示挪到设置项下面
+    presetStatus.remove();
+    containerEl.appendChild(presetStatus);
+
+    // ------------------------------------------------------------ 同步（本阶段只保存设置）
+    new Setting(containerEl).setName(t('settings.sync.heading')).setHeading();
+
+    new Setting(containerEl)
+      .setName(t('settings.autoSync.name'))
+      .setDesc(t('settings.autoSync.desc'))
+      .addToggle((tg) => {
+        tg.setValue(s.autoSync).onChange(async (v) => {
+          s.autoSync = v;
+          await plugin.saveSettings();
+        });
+      });
+
+    new Setting(containerEl)
+      .setName(t('settings.interval.name'))
+      .addText((text) => {
+        text.inputEl.type = 'number';
+        text.inputEl.min = '1';
+        text.setValue(String(s.syncIntervalValue));
+        text.onChange(async (v) => {
+          const n = parseInt(v, 10);
+          if (!Number.isFinite(n) || n < 1) return;
+          s.syncIntervalValue = Math.min(10080, n);
+          await plugin.saveSettings();
+        });
+      })
+      .addDropdown((dd) => {
+        dd.addOption('min', t('settings.interval.min'));
+        dd.addOption('h', t('settings.interval.hour'));
+        dd.setValue(s.syncIntervalUnit);
+        dd.onChange(async (v) => {
+          s.syncIntervalUnit = v === 'h' ? 'h' : 'min';
+          await plugin.saveSettings();
+        });
+      });
+
+    // ------------------------------------------------------------ 检查
+    new Setting(containerEl).setName(t('settings.test.heading')).setHeading();
+    const testResult = containerEl.createDiv({ cls: 'koodo-setting-status' });
+    new Setting(containerEl)
+      .setName(t('settings.test.button'))
+      .addButton((btn) => {
+        btn
+          .setButtonText(t('settings.test.button'))
+          .setCta()
+          .onClick(async () => {
+            btn.setDisabled(true);
+            testResult.setText(t('test.running'));
+            testResult.removeClass('mod-warning');
+            const r = await plugin.testConnection();
+            testResult.setText(r.message);
+            if (r.ok) testResult.removeClass('mod-warning');
+            else testResult.addClass('mod-warning');
+            btn.setDisabled(false);
+          });
+      });
+  }
+
+  private async refreshCalibreStatus(el: HTMLElement): Promise<void> {
+    el.setText(this.plugin.t('settings.calibre.checking'));
+    el.removeClass('mod-warning');
+    const info = await this.plugin.bridge.findCalibre(false);
+    if (el.isConnected === false) return; // 页面已重绘
+    if (info) {
+      el.setText(this.plugin.t('settings.calibre.detected', { path: info.exe, version: info.version }));
+      el.removeClass('mod-warning');
+    } else {
+      el.setText(this.plugin.t('settings.calibre.notFound'));
+      el.addClass('mod-warning');
+    }
+  }
+}

@@ -1,0 +1,25 @@
+{
+  "name": "koodo-reader-sync",
+  "version": "0.1.0",
+  "description": "Obsidian plugin: sync highlights and notes from Koodo Reader into your vault.",
+  "main": "main.js",
+  "scripts": {
+    "dev": "node esbuild.config.mjs",
+    "build": "node ./node_modules/typescript/bin/tsc -noEmit -skipLibCheck && node esbuild.config.mjs production",
+    "typecheck": "node ./node_modules/typescript/bin/tsc -noEmit -skipLibCheck"
+  },
+  "keywords": [
+    "obsidian",
+    "koodo-reader",
+    "highlights"
+  ],
+  "author": "Koodo Sync",
+  "license": "MIT",
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "builtin-modules": "^3.3.0",
+    "esbuild": "^0.25.0",
+    "obsidian": "latest",
+    "typescript": "^5.6.0"
+  }
+}

@@ -1,0 +1,145 @@
+import * as fs from 'fs';
+import * as path from 'path';
+import type { LanguageSetting } from './i18n';
+
+/** 标签预设：预设名 → { 高亮底色 hex → 末尾标签 } */
+export type TagPresets = Record<string, Record<string, string>>;
+
+export const DEFAULT_TAG_PRESETS: TagPresets = {
+  semantic: {
+    '#FEF3CD': 'Reasoning',
+    '#CDE9FA': 'Concept',
+    '#CEFACD': 'Example',
+    '#F3C9C9': 'Claim',
+  },
+  color: {
+    '#FEF3CD': 'c/yellow',
+    '#CDE9FA': 'c/blue',
+    '#CEFACD': 'c/green',
+    '#F3C9C9': 'c/pink',
+  },
+};
+
+export interface KoodoSyncSettings {
+  language: LanguageSetting;
+  /** Calibre 可执行文件或安装目录；空 = 自动检测 */
+  calibrePath: string;
+  /** Koodo 数据目录（包含 config/ book/ cover/） */
+  koodoDir: string;
+  /** 库内相对输出目录 */
+  outDir: string;
+  /** 默认拆到第几级标题 */
+  depth: number;
+  tagPreset: string;
+  tagPresets: TagPresets;
+  autoSync: boolean;
+  syncIntervalValue: number;
+  syncIntervalUnit: 'min' | 'h';
+}
+
+export const DEFAULT_SETTINGS: KoodoSyncSettings = {
+  language: 'auto',
+  calibrePath: '',
+  koodoDir: '',
+  outDir: 'Learning/A.Books Contect&Notes',
+  depth: 1,
+  tagPreset: 'semantic',
+  tagPresets: DEFAULT_TAG_PRESETS,
+  autoSync: false,
+  syncIntervalValue: 30,
+  syncIntervalUnit: 'min',
+};
+
+export function clonePresets(p: TagPresets): TagPresets {
+  const out: TagPresets = {};
+  for (const [name, map] of Object.entries(p || {})) {
+    out[name] = { ...(map || {}) };
+  }
+  return out;
+}
+
+/**
+ * 解析设置页里「标签预设（进阶 JSON）」的文本。
+ * 结构必须是 预设名 → { "#RRGGBB": "标签" }；任何一项不合法都返回 null（整体不保存）。
+ */
+export function parseTagPresets(text: string): TagPresets | null {
+  let raw: unknown;
+  try {
+    raw = JSON.parse(text);
+  } catch (e) {
+    return null;
+  }
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const out: TagPresets = {};
+  for (const [name, map] of Object.entries(raw as Record<string, unknown>)) {
+    const pname = String(name).trim();
+    if (!pname || !map || typeof map !== 'object' || Array.isArray(map)) return null;
+    const m: Record<string, string> = {};
+    for (const [color, label] of Object.entries(map as Record<string, unknown>)) {
+      if (typeof label !== 'string' || !label.trim()) return null;
+      const hex = String(color).trim().toUpperCase();
+      if (!/^#[0-9A-F]{6}$/.test(hex)) return null;
+      m[hex] = label.trim();
+    }
+    if (!Object.keys(m).length) return null;
+    out[pname] = m;
+  }
+  return Object.keys(out).length ? out : null;
+}
+
+/** 把 data.json 里的原始值收敛成合法设置（缺字段、坏字段都回退默认）。 */
+export function normalizeSettings(raw: any): KoodoSyncSettings {
+  const r = raw && typeof raw === 'object' ? raw : {};
+  const presets = typeof r.tagPresets === 'object' && r.tagPresets
+    ? parseTagPresets(JSON.stringify(r.tagPresets)) || clonePresets(DEFAULT_TAG_PRESETS)
+    : clonePresets(DEFAULT_TAG_PRESETS);
+  let preset = typeof r.tagPreset === 'string' ? r.tagPreset : DEFAULT_SETTINGS.tagPreset;
+  if (!presets[preset]) preset = Object.keys(presets)[0] || 'semantic';
+  const lang: LanguageSetting = r.language === 'zh-cn' || r.language === 'en' || r.language === 'auto'
+    ? r.language
+    : 'auto';
+  let depth = Number(r.depth);
+  if (!Number.isFinite(depth)) depth = DEFAULT_SETTINGS.depth;
+  depth = Math.max(1, Math.min(6, Math.round(depth)));
+  let interval = Number(r.syncIntervalValue);
+  if (!Number.isFinite(interval)) interval = DEFAULT_SETTINGS.syncIntervalValue;
+  interval = Math.max(1, Math.min(10080, Math.round(interval)));
+  return {
+    language: lang,
+    calibrePath: typeof r.calibrePath === 'string' ? r.calibrePath.trim() : '',
+    koodoDir: normalizeKoodoDir(typeof r.koodoDir === 'string' ? r.koodoDir : ''),
+    outDir: typeof r.outDir === 'string' && r.outDir.trim() ? r.outDir.trim() : DEFAULT_SETTINGS.outDir,
+    depth,
+    tagPreset: preset,
+    tagPresets: presets,
+    autoSync: !!r.autoSync,
+    syncIntervalValue: interval,
+    syncIntervalUnit: r.syncIntervalUnit === 'h' ? 'h' : 'min',
+  };
+}
+
+function exists(p: string): boolean {
+  try {
+    return fs.existsSync(p);
+  } catch (e) {
+    return false;
+  }
+}
+
+/**
+ * 用户可能填 Koodo 数据目录，也可能填了里面的 config 目录；统一成含 config/ 的那一层。
+ */
+export function normalizeKoodoDir(input: string): string {
+  let p = (input || '').trim().replace(/^["']+|["']+$/g, '');
+  if (!p) return '';
+  const clean = p.replace(/[\\/]+$/, '');
+  if (!clean) return '';
+  if (exists(path.join(clean, 'config', 'notes.db'))) return path.normalize(clean);
+  if (exists(path.join(clean, 'notes.db'))) return path.normalize(path.dirname(clean));
+  return clean;
+}
+
+export function koodoDirLooksValid(dir: string): boolean {
+  const d = normalizeKoodoDir(dir);
+  return !!d && exists(path.join(d, 'config', 'notes.db'));
+}

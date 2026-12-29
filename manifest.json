@@ -1,0 +1,9 @@
+{
+  "id": "koodo-sync",
+  "name": "Koodo Reader Sync",
+  "version": "0.1.0",
+  "minAppVersion": "1.5.0",
+  "description": "Sync highlights and notes from Koodo Reader into your vault as chapter notes, with a Koodo-style shelf and notes panel.",
+  "author": "Koodo Sync",
+  "isDesktopOnly": true
+}
