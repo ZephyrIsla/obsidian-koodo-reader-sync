@@ -335,7 +335,8 @@ def progress_map(koodo_cfg):
                 if isinstance(v, dict):
                     pct = v.get("percentage")
                     if pct is not None and str(pct).strip() != "":
-                        out[bk] = max(0, min(100, int(round(float(pct) * 100))))
+                        # 0–100 的百分数，保留两位小数（例如 1.10 表示 1.10%）
+                        out[bk] = round(max(0.0, min(100.0, float(pct) * 100.0)), 2)
             except Exception:
                 pass
     return out
@@ -358,6 +359,40 @@ def book_file(book_dir, key, fmt):
     return None
 
 
+def inspect_files(vault, st):
+    """对比 state 记录的文件 hash 与磁盘内容 → 手改 / 缺失 / 锁定 的计数。
+
+    与 cmd_job 的判定保持一致：锁定（koodo_locked: true）优先；其次读盘文本按 \\n 归一后比 sha1；
+    磁盘上找不到或读不了算缺失（下次同步会当作新建重新生成）。
+    """
+    out = {"edited": 0, "missing": 0, "locked": 0}
+    files = st.get("files") or {}
+    target = (st.get("target") or "").strip()
+    if not files or not target or not vault:
+        return out
+    try:
+        base = _resolve_target(vault, target)
+    except Exception:
+        return out
+    for fn, info in files.items():
+        fp = os.path.join(base, fn)
+        if not os.path.exists(fp):
+            out["missing"] += 1
+            continue
+        txt = _read_text(fp)
+        if txt is None:
+            out["missing"] += 1
+            continue
+        locked_key = re.escape("koodo_locked")
+        if re.search(rf"^{locked_key}:\s*true", txt, re.M):
+            out["locked"] += 1
+            continue
+        prev = info.get("hash") if isinstance(info, dict) else ""
+        if prev and sha1_text(txt) != prev:
+            out["edited"] += 1
+    return out
+
+
 # ---------------------------------------------------------------- catalog
 
 def cmd_catalog(args, cfg):
@@ -366,12 +401,24 @@ def cmd_catalog(args, cfg):
     meta = load_books_meta(paths["books_db"])
     kcfg = read_koodo_config(paths["koodo_dir"])
     prog = progress_map(kcfg)
-    fav = kcfg.get("favoriteBooks") if isinstance(kcfg.get("favoriteBooks"), dict) else []
-    fav_set = set(fav if isinstance(fav, list) else [])
+    fav_raw = kcfg.get("favoriteBooks")
+    if isinstance(fav_raw, str):
+        try:
+            fav_raw = json.loads(fav_raw)
+        except Exception:
+            fav_raw = []
+    if isinstance(fav_raw, dict):
+        fav_set = set(str(x) for x in fav_raw.keys())
+    elif isinstance(fav_raw, list):
+        fav_set = set(str(x) for x in fav_raw)
+    else:
+        fav_set = set()
     shelves = kcfg.get("shelfList") if isinstance(kcfg.get("shelfList"), dict) else {}
     book_shelves = defaultdict(list)
+    shelf_order = []
     for sname, keys in shelves.items():
         if isinstance(keys, list):
+            shelf_order.append({"name": sname, "total": len(keys)})
             for bk in keys:
                 book_shelves[bk].append(sname)
 
@@ -403,6 +450,7 @@ def cmd_catalog(args, cfg):
         fmt = (bm.get("format") or "").lower()
         bp = book_file(paths["book_dir"], bk, fmt)
         last_key = max((r["key"] for r in rs), default="")
+        fstats = inspect_files(cfg.get("vault") or "", st) if st else {"edited": 0, "missing": 0, "locked": 0}
         books.append({
             "key": bk,
             "name": bm.get("name") or (rs[0]["bookName"] if rs else "未命名"),
@@ -427,6 +475,9 @@ def cmd_catalog(args, cfg):
             "importedHash": imported_hash,
             "dirty": bool(imported) and imported_hash != hs,
             "fileCount": len(files),
+            "editedFiles": fstats["edited"],
+            "missingFiles": fstats["missing"],
+            "lockedFiles": fstats["locked"],
             "importedAt": st.get("importedAt") or "",
             "target": st.get("target") or "",
         })
@@ -437,6 +488,7 @@ def cmd_catalog(args, cfg):
         "notesDb": paths["notes_db"],
         "count": len(books),
         "notesTotal": len(recs),
+        "shelfOrder": shelf_order,
         "presets": list((cfg.get("tag_presets") or {}).keys()),
         "tagPreset": cfg.get("tag_preset"),
         "defaultDepth": int(cfg.get("depth") or 1),

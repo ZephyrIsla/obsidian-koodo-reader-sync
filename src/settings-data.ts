@@ -20,6 +20,8 @@ export const DEFAULT_TAG_PRESETS: TagPresets = {
   },
 };
 
+export type ShelfViewMode = 'cover' | 'card' | 'list';
+
 export interface KoodoSyncSettings {
   language: LanguageSetting;
   /** Calibre 可执行文件或安装目录；空 = 自动检测 */
@@ -37,6 +39,12 @@ export interface KoodoSyncSettings {
   autoSync: boolean;
   syncIntervalValue: number;
   syncIntervalUnit: 'min' | 'h';
+  /** 书架视图上次选的展示方式（封面 / 卡片 / 列表） */
+  shelfView: ShelfViewMode;
+  /** 最近一次同步完成的时间（ISO 字符串）；空 = 从未同步 */
+  lastSyncAt: string;
+  /** 可选：库内「总索引页」路径，填了书架顶部才显示打开按钮 */
+  indexPage: string;
 }
 
 export const DEFAULT_SETTINGS: KoodoSyncSettings = {
@@ -51,6 +59,9 @@ export const DEFAULT_SETTINGS: KoodoSyncSettings = {
   autoSync: false,
   syncIntervalValue: 30,
   syncIntervalUnit: 'min',
+  shelfView: 'cover',
+  lastSyncAt: '',
+  indexPage: '',
 };
 
 export function clonePresets(p: TagPresets): TagPresets {
@@ -119,6 +130,9 @@ export function normalizeSettings(raw: any): KoodoSyncSettings {
     autoSync: !!r.autoSync,
     syncIntervalValue: interval,
     syncIntervalUnit: r.syncIntervalUnit === 'h' ? 'h' : 'min',
+    shelfView: r.shelfView === 'card' || r.shelfView === 'list' || r.shelfView === 'cover' ? r.shelfView : 'cover',
+    lastSyncAt: typeof r.lastSyncAt === 'string' ? r.lastSyncAt.trim() : '',
+    indexPage: typeof r.indexPage === 'string' ? r.indexPage.trim() : '',
   };
 }
 

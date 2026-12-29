@@ -1,4 +1,4 @@
-import { Notice, Plugin } from 'obsidian';
+import { Notice, Plugin, type WorkspaceLeaf } from 'obsidian';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
@@ -6,12 +6,16 @@ import { BridgeError, KoodoBridge } from './bridge';
 import { resolveLocale, translate, type Locale, type MessageKey } from './i18n';
 import { KoodoSyncSettings, normalizeSettings, safeName } from './settings-data';
 import { KoodoSyncSettingTab } from './settings-tab';
-import { buildJob, collectErrors, type CatalogResult, type JobReport, type SyncBookRef } from './sync';
+import { formatLocalTime, normalizeCatalog, parseUpTarget, type ShelfCatalog } from './shelf/data';
+import { buildJob, collectErrors, type JobReport, type SyncBookRef } from './sync';
+import { ShelfView, VIEW_TYPE_SHELF } from './views/shelf-view';
 
 export interface TestResult {
   ok: boolean;
   message: string;
 }
+
+export type ShelfChangeReason = 'start' | 'end' | 'locale';
 
 interface SyncPlan {
   books?: SyncBookRef[];
@@ -21,6 +25,14 @@ interface SyncPlan {
   prefixName?: string;
 }
 
+export interface DetailInfo {
+  /** 笔记里 up 写的链接目标（原样） */
+  link: string;
+  /** 解析后的库内路径（带 .md） */
+  path: string;
+  exists: boolean;
+}
+
 export default class KoodoSyncPlugin extends Plugin {
   settings!: KoodoSyncSettings;
   bridge!: KoodoBridge;
@@ -28,6 +40,8 @@ export default class KoodoSyncPlugin extends Plugin {
   private vaultPath = '';
   private commandRefs: Array<{ cmd: any; key: MessageKey }> = [];
   private running = false;
+  private shelfListeners = new Set<(reason: ShelfChangeReason) => void>();
+  private statusBarEl: HTMLElement | null = null;
 
   async onload(): Promise<void> {
     await this.loadSettings();
@@ -42,6 +56,12 @@ export default class KoodoSyncPlugin extends Plugin {
 
     this.addSettingTab(new KoodoSyncSettingTab(this.app, this));
 
+    this.registerView(VIEW_TYPE_SHELF, (leaf: WorkspaceLeaf) => new ShelfView(leaf, this));
+
+    this.addRibbonIcon('book-open', this.t('cmd.openShelf'), () => {
+      void this.openShelf();
+    });
+
     this.registerCommand('test-connection', 'cmd.testConnection', () => {
       void this.runTestCommand();
     });
@@ -51,6 +71,11 @@ export default class KoodoSyncPlugin extends Plugin {
     this.registerCommand('sync-current', 'cmd.syncCurrent', () => {
       this.runSyncCurrentCommand();
     });
+    this.registerCommand('open-shelf', 'cmd.openShelf', () => {
+      void this.openShelf();
+    });
+
+    this.setupStatusBar();
   }
 
   private registerCommand(id: string, key: MessageKey, callback: () => void): void {
@@ -74,6 +99,11 @@ export default class KoodoSyncPlugin extends Plugin {
     for (const { cmd, key } of this.commandRefs) {
       cmd.name = this.t(key);
     }
+    if (this.statusBarEl) {
+      this.statusBarEl.setAttr('aria-label', this.t('cmd.openShelf'));
+    }
+    this.updateStatusBar();
+    this.emitShelfChange('locale');
   }
 
   async loadSettings(): Promise<void> {
@@ -94,7 +124,82 @@ export default class KoodoSyncPlugin extends Plugin {
     return this.t('err.bridge', { msg: String((e as any)?.message ?? e) });
   }
 
-  /** 设置页「测试连接」和命令「测试 Koodo 连接」共用 */
+  // ------------------------------------------------------------ 状态栏 / 书架事件
+
+  private setupStatusBar(): void {
+    const el = this.addStatusBarItem();
+    if (!el) return;
+    el.addClass('koodo-status');
+    el.addClass('mod-clickable');
+    this.statusBarEl = el;
+    this.registerDomEvent(el, 'click', () => {
+      void this.openShelf();
+    });
+    this.updateStatusBar();
+  }
+
+  /** 上次同步时间（本地 `YYYY-MM-DD HH:mm`）：优先 lastSyncAt，空的旧状态回退到 state.json 里最新的 importedAt */
+  lastSyncTimeText(): string {
+    const fromSetting = formatLocalTime(this.settings.lastSyncAt);
+    if (fromSetting) return fromSetting;
+    try {
+      const st = this.readState();
+      let best = '';
+      for (const b of Object.values(st.books || {}) as any[]) {
+        const t = String(b && b.importedAt ? b.importedAt : '');
+        if (/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}/.test(t) && t > best) best = t;
+      }
+      return best ? best.slice(0, 16) : '';
+    } catch (e) {
+      return '';
+    }
+  }
+
+  updateStatusBar(): void {
+    const el = this.statusBarEl;
+    if (!el) return;
+    const time = this.lastSyncTimeText();
+    el.setText(time ? this.t('status.synced', { time }) : this.t('status.never'));
+    if (typeof el.setAttr === 'function') el.setAttr('aria-label', this.t('cmd.openShelf'));
+  }
+
+  onShelfChange(cb: (reason: ShelfChangeReason) => void): () => void {
+    this.shelfListeners.add(cb);
+    return () => {
+      this.shelfListeners.delete(cb);
+    };
+  }
+
+  emitShelfChange(reason: ShelfChangeReason): void {
+    for (const cb of Array.from(this.shelfListeners)) {
+      try {
+        cb(reason);
+      } catch (e) {
+        console.error('[koodo-sync] shelf listener error:', e);
+      }
+    }
+  }
+
+  isBusy(): boolean {
+    return this.running;
+  }
+
+  /** 打开（或聚焦已打开的）书架标签页 */
+  async openShelf(): Promise<void> {
+    const ws: any = this.app.workspace;
+    const existing = ws.getLeavesOfType(VIEW_TYPE_SHELF) || [];
+    if (existing.length) {
+      await ws.revealLeaf(existing[0]);
+      return;
+    }
+    const leaf: any = ws.getLeaf('tab');
+    await leaf.setViewState({ type: VIEW_TYPE_SHELF, active: true });
+    await ws.revealLeaf(leaf);
+  }
+
+  // ------------------------------------------------------------ 测试连接
+
+  /** 设置页「测试连接」和命令「测试连接」共用 */
   async testConnection(): Promise<TestResult> {
     try {
       const calibre = await this.bridge.findCalibre(true);
@@ -120,15 +225,17 @@ export default class KoodoSyncPlugin extends Plugin {
     new Notice(r.message, r.ok ? 6000 : 10000);
   }
 
-  // ------------------------------------------------------------ 同步（M1）
-
-  fetchCatalog(): Promise<CatalogResult> {
-    return this.bridge.call<CatalogResult>(['--catalog'], { timeoutMs: 120000 });
-  }
+  // ------------------------------------------------------------ 同步
 
   /** 同步状态文件：放插件目录下，和 data.json 同级 */
   statePath(): string {
     return path.join(this.getPluginDir(this.vaultPath), 'state.json');
+  }
+
+  /** 书架数据：带 state 路径，顺带算出每本书的 手改 / 缺失 / 锁定 文件数 */
+  async fetchCatalog(): Promise<ShelfCatalog> {
+    const raw = await this.bridge.call<any>(['--catalog', '--state', this.statePath()], { timeoutMs: 120000 });
+    return normalizeCatalog(raw);
   }
 
   /** 调桥接 --job，把给定书按当前设置（默认颗粒度、outDir）同步进库 */
@@ -180,13 +287,14 @@ export default class KoodoSyncPlugin extends Plugin {
     return s;
   }
 
-  /** 统一的通知流程：先挂「同步中」，跑完换成结果或错误 */
+  /** 统一的通知流程：先挂「同步中」，跑完换成结果或错误；并通知书架刷新 */
   private async runJobWithNotices(loader: () => Promise<SyncPlan>): Promise<void> {
     if (this.running) {
       new Notice(this.t('sync.busy'), 4000);
       return;
     }
     this.running = true;
+    this.emitShelfChange('start');
     const notice = new Notice(this.t('sync.running'), 0);
     try {
       const plan = await loader();
@@ -200,6 +308,13 @@ export default class KoodoSyncPlugin extends Plugin {
       if (plan.prefixName) {
         text = this.t('sync.bookResult', { name: plan.prefixName, summary: text });
       }
+      this.settings.lastSyncAt = new Date().toISOString();
+      try {
+        await this.saveSettings();
+      } catch (e) {
+        console.error('[koodo-sync] save lastSyncAt failed:', e);
+      }
+      this.updateStatusBar();
       notice.hide();
       new Notice(text, 8000);
     } catch (e) {
@@ -208,13 +323,20 @@ export default class KoodoSyncPlugin extends Plugin {
       new Notice(this.describeError(e), 10000);
     } finally {
       this.running = false;
+      this.emitShelfChange('end');
     }
+  }
+
+  /** 书架里点「导入」/「导入所选」用：按每本书当前设置（默认颗粒度）同步 */
+  async runSyncForBooks(books: SyncBookRef[], prefixName?: string): Promise<void> {
+    if (!books.length) return;
+    await this.runJobWithNotices(async () => ({ books, prefixName }));
   }
 
   private runSyncAllCommand(): void {
     void this.runJobWithNotices(async () => {
       const cat = await this.fetchCatalog();
-      const books = (cat.books || []).filter((b) => (b.notes || 0) > 0);
+      const books = cat.books.filter((b) => (b.notes || 0) > 0);
       if (!books.length) return { directMessage: this.t('sync.noBooks') };
       return { books: books.map((b) => ({ key: b.key, name: b.name })) };
     });
@@ -233,9 +355,92 @@ export default class KoodoSyncPlugin extends Plugin {
       }
       const folder = rest.split('/')[0] || '';
       const cat = await this.fetchCatalog();
-      const book = (cat.books || []).find((b) => safeName(b.name).toLowerCase() === folder.toLowerCase());
+      const book = cat.books.find((b) => safeName(b.name).toLowerCase() === folder.toLowerCase());
       if (!book) return { directMessage: this.t('sync.bookNotFound') };
       return { books: [{ key: book.key, name: book.name }], prefixName: book.name };
     });
+  }
+
+  // ------------------------------------------------------------ 详情页 / 索引页
+
+  private readState(): any {
+    try {
+      return JSON.parse(fs.readFileSync(this.statePath(), 'utf8'));
+    } catch (e) {
+      return { books: {} };
+    }
+  }
+
+  private vaultAbs(rel: string): string {
+    if (/^[A-Za-z]:[\\/]/.test(rel) || rel.startsWith('/')) return rel;
+    return path.join(this.vaultPath, ...rel.replace(/\\/g, '/').split('/').filter(Boolean));
+  }
+
+  /** 库内相对路径（或 wikilink 目标）对应的笔记是否存在 */
+  fileExists(linkOrPath: string): boolean {
+    const raw = String(linkOrPath || '').replace(/\\/g, '/').replace(/^\/+/, '');
+    if (!raw) return false;
+    const rel = /\.md$/i.test(raw) ? raw : raw + '.md';
+    const vault: any = this.app.vault;
+    try {
+      if (typeof vault.getAbstractFileByPath === 'function' && vault.getAbstractFileByPath(rel)) return true;
+    } catch (e) {
+      // fall through to fs
+    }
+    try {
+      return fs.existsSync(this.vaultAbs(rel));
+    } catch (e) {
+      return false;
+    }
+  }
+
+  /** 从 state 里已生成的章节笔记的 frontmatter `up` 解析这本书的 Detail 页 */
+  detailInfoForBook(book: { key: string }): DetailInfo | null {
+    const st = this.readState()?.books?.[book.key];
+    const files = st && typeof st.files === 'object' && st.files ? Object.keys(st.files) : [];
+    const target = String(st?.target || '').replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+    if (!files.length || !target) return null;
+    let text = '';
+    try {
+      text = fs.readFileSync(this.vaultAbs(target + '/' + files[0]), 'utf8');
+    } catch (e) {
+      return null;
+    }
+    const link = parseUpTarget(text);
+    if (!link) return null;
+    const rel = (/\.md$/i.test(link) ? link : link + '.md').replace(/^\/+/, '');
+    return { link, path: rel, exists: this.fileExists(link) };
+  }
+
+  /** 在库内新标签页打开一个链接目标（路径 / wikilink 目标均可） */
+  async openVaultLink(link: string, sourcePath = ''): Promise<void> {
+    const ws: any = this.app.workspace;
+    if (typeof ws.openLinkText === 'function') {
+      await ws.openLinkText(link, sourcePath, 'tab');
+      return;
+    }
+    const file = this.app.vault.getAbstractFileByPath?.(/\.md$/i.test(link) ? link : link + '.md');
+    const leaf = ws.getLeaf('tab');
+    if (file && leaf && typeof leaf.openFile === 'function') await leaf.openFile(file);
+  }
+
+  async openDetailForBook(book: { key: string; name?: string }): Promise<boolean> {
+    const info = this.detailInfoForBook(book);
+    if (!info || !info.exists) {
+      new Notice(this.t('shelf.noDetail'), 5000);
+      return false;
+    }
+    await this.openVaultLink(info.link);
+    return true;
+  }
+
+  async openIndexPage(): Promise<void> {
+    const raw = String(this.settings.indexPage || '').trim();
+    if (!raw) return;
+    if (!this.fileExists(raw)) {
+      new Notice(this.t('shelf.noIndex', { path: raw }), 6000);
+      return;
+    }
+    await this.openVaultLink(raw);
   }
 }

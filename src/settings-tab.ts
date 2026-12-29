@@ -152,6 +152,20 @@ export class KoodoSyncSettingTab extends PluginSettingTab {
       });
 
     new Setting(containerEl)
+      .setName(t('settings.indexPage.name'))
+      .setDesc(t('settings.indexPage.desc'))
+      .addText((text) => {
+        text
+          .setPlaceholder(t('settings.indexPage.placeholder'))
+          .setValue(s.indexPage)
+          .onChange(async (v) => {
+            s.indexPage = v.trim();
+            await plugin.saveSettings();
+            plugin.emitShelfChange('locale');
+          });
+      });
+
+    new Setting(containerEl)
       .setName(t('settings.depth.name'))
       .setDesc(t('settings.depth.desc'))
       .addDropdown((dd) => {
