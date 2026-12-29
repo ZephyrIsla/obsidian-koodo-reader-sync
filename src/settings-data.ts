@@ -30,6 +30,8 @@ export interface KoodoSyncSettings {
   outDir: string;
   /** 默认拆到第几级标题 */
   depth: number;
+  /** 无高亮/批注的章节是否也建（只有 frontmatter 的）空文件 */
+  createEmpty: boolean;
   tagPreset: string;
   tagPresets: TagPresets;
   autoSync: boolean;
@@ -43,6 +45,7 @@ export const DEFAULT_SETTINGS: KoodoSyncSettings = {
   koodoDir: '',
   outDir: 'Learning/A.Books Contect&Notes',
   depth: 1,
+  createEmpty: false,
   tagPreset: 'semantic',
   tagPresets: DEFAULT_TAG_PRESETS,
   autoSync: false,
@@ -110,6 +113,7 @@ export function normalizeSettings(raw: any): KoodoSyncSettings {
     koodoDir: normalizeKoodoDir(typeof r.koodoDir === 'string' ? r.koodoDir : ''),
     outDir: typeof r.outDir === 'string' && r.outDir.trim() ? r.outDir.trim() : DEFAULT_SETTINGS.outDir,
     depth,
+    createEmpty: !!r.createEmpty,
     tagPreset: preset,
     tagPresets: presets,
     autoSync: !!r.autoSync,
@@ -142,4 +146,24 @@ export function normalizeKoodoDir(input: string): string {
 export function koodoDirLooksValid(dir: string): boolean {
   const d = normalizeKoodoDir(dir);
   return !!d && exists(path.join(d, 'config', 'notes.db'));
+}
+
+const WIN_RESERVED = new Set<string>([
+  'con', 'prn', 'aux', 'nul',
+  ...Array.from({ length: 9 }, (_, i) => `com${i + 1}`),
+  ...Array.from({ length: 9 }, (_, i) => `lpt${i + 1}`),
+]);
+
+/**
+ * 与 koodo2ob.py 的 safe_name() 保持一致：
+ * 非法文件名字符换空格、压缩空白、截到 80 字符、Windows 保留名加下划线、空名兜底。
+ * 用来算每本书的输出子文件夹名（outDir/<safeName(书名)>）。
+ */
+export function safeName(input: string, limit = 80): string {
+  let s = String(input || '').replace(/[\\/:*?"<>|\r\n\t]/g, ' ').trim();
+  s = s.replace(/\s+/g, ' ');
+  s = s.slice(0, limit).replace(/[ .]+$/g, '');
+  if (!s) return '未命名';
+  if (WIN_RESERVED.has(s.toLowerCase())) s = '_' + s;
+  return s;
 }

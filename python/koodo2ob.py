@@ -1,0 +1,2103 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+koodo2ob —— 把 Koodo Reader 导出的 JSON 变成 Obsidian 章节笔记
+
+三条铁律：
+  1. 章节文件是机器产物，全量重生成。要手改就先在 frontmatter 加 koodo_locked: true。
+  2. 内容不变就不写盘（不刷新 Obsidian，不产生 git 噪声）。
+  3. 每条标注 = 一个段落：正文（软换行保留）+ 末尾标签；批注另起一段。
+
+层级从哪来：
+  Koodo 的 chapter 字段只有「章」（h1），小节信息在 chapterIndex 里。
+  脚本直接打开 <bookKey>.epub，按 spine 顺序抽 h1~h6 建树，
+  再用 chapterIndex + characterRange.start 把每条标注落到具体小节。
+  没有 epub（pdf/mobi/azw3）或解析不出来时，退回「一章一文件」的老办法。
+
+双击「生成笔记.bat」走菜单；也可以用命令行参数直接跑。
+"""
+
+import argparse
+import bisect
+import html as _html
+import json
+import os
+import re
+import sys
+import shutil
+import subprocess
+import tempfile
+import time
+import zipfile
+import xml.etree.ElementTree as ET
+
+try:                                  # 读 PDF 目录用；没装就退回一章一文件
+    import pymupdf
+except ImportError:                   # 老版本只提供 fitz 这个名字
+    try:
+        import fitz as pymupdf
+    except ImportError:
+        pymupdf = None
+from urllib.parse import unquote
+from collections import defaultdict
+
+# ---------------------------------------------------------------- 默认配置
+
+DEFAULT_CONFIG = {
+    # ---------------- 路径（只需要设一次，菜单里改）
+    "src": "",                 # Koodo 导出 JSON 所在文件夹
+    "vault": "",               # Obsidian 库根目录
+    "book_dir": "",            # Koodo 书库目录（里面是 <bookKey>.epub），用来读目录
+    "out_dir": "Learning/A.Books Contect&Notes",
+
+    # ---------------- 层级
+    "use_toc": True,           # True=按 epub 标题层级；False=按 Koodo 的 chapter 分组
+    "depth": 1,                # 默认拆到第几级标题：1=一章一文件，2=小节也单独成文件
+    "create_empty": False,     # True=没有任何高亮/批注的章节也生成文件（只有 frontmatter）
+
+    # ---------------- 文件名与文件夹
+    # 占位符：{num} 章节号 / {chapter} 标题（已去掉「第X章」）/ {title} 原始标题
+    #         {book} / {level} / {index}/{index:02d} / {parent}
+    "book_folder": "{book}",   # 留空 "" = 不建书名子文件夹
+    "filename": "{num} {chapter}",
+
+    # ---------------- frontmatter（属性）
+    # 一行一个，原样写进 YAML 头部；空数组 [] = 完全不写 frontmatter
+    # 占位符：{count} 条数 / {parent} 父笔记名（章=书名）/ {book} / {chapter} / {num} / {date} / {tags} / {file}
+    "frontmatter": [
+        "up:",
+        '  - "[[{parent}]]"',
+        'jump: "{jumplink}"',
+        "highlights: {count}",
+        "date: {date}",
+    ],
+    "date_fmt": "%Y-%m-%d",
+
+    # 顶层章的 up 指到哪个文件夹里的「书名」页（留空 = 只写书名，不带路径）
+    "up_dir": "Learning/B.Books Details",
+    # book 属性填什么。默认填 Koodo 的原书链接，点一下直接跳回 Koodo 打开，
+    # 不用把 epub 放进库里（书挪了位置也不影响）。
+    "book_link": "koodo-reader://open-book?bookKey={bookKey}",
+    # 跳到本章：用本章第一条标注的 noteKey，Koodo 会打开该书并把阅读位置
+    # 设到那条标注的 cfi 上（源码 open-note-from-link 就是这么干的）
+    "jump_link": "koodo-reader://open-note?noteKey={noteKey}",
+
+    # ---------------- 背景高亮色 → 末尾标签
+    # 必须 ASCII（Obsidian 的 cm-tag-* 类名会抹掉非 ASCII）；斜杠可以，
+    # 而且斜杠才是嵌套标签，标签面板里能收起
+    "tag_preset": "semantic",             # 默认用哪套
+    "tag_presets": {
+        "semantic": {                     # 新书：有语义分类
+            "#FEF3CD": "Reasoning",       # 黄：怎么推出来的 / 凭什么这么说
+            "#CDE9FA": "Concept",         # 蓝：值得记住的概念
+            "#CEFACD": "Example",         # 绿：举例
+            "#F3C9C9": "Claim",           # 粉：主张 / 观点
+        },
+        "color": {                        # 旧书：只按颜色，不冒充语义
+            # 用斜杠是故意的：Obsidian 里 #c/yellow 是嵌套标签，
+            # 标签面板会收在 c 底下；换成 c-yellow 就变成四个平级标签。
+            "#FEF3CD": "c/yellow",
+            "#CDE9FA": "c/blue",
+            "#CEFACD": "c/green",
+            "#F3C9C9": "c/pink",
+        },
+    },
+    # 每本书单独指定用哪套（书名 → 预设名），菜单里改，也可手写
+    "book_overrides": {},
+
+    # ---------------- 下划线色 → 原生高亮里的表情
+    "underline_emoji": {
+        "#FF0000": "🔴",
+        "#FF9900": "🟠",
+        "#2EFF2E": "🟢",
+        "#60A5FA": "🔵",
+    },
+    "nested_mark": "==",          # 二次高亮用 markdown 还是 <mark>：填 "==" 或 "mark"
+
+    # ---------------- 文本细节
+    "tag_order": "user_first",    # user_first: … #有意思 #claim / color_first: 反过来
+    "keep_koodo_tags": True,      # Koodo 里打的标签是否跟着导出
+    "koodo_tag_strip": [],        # 要剥掉的前缀，如 ["Book/"]；留空则原样保留
+    "note_prefix": "—— ",         # 批注前缀
+    "soft_wrap": True,            # 保留原文换行（软换行，不拆段）
+    "escape_leading": True,       # 行首 - # 1. 自动加反斜杠
+    "para_gap": 1,                # 段落之间空几行
+    "locked_key": "koodo_locked", # frontmatter 里写 xxx: true 就跳过这一章
+}
+
+TOL = 6
+BAD_FS = re.compile(r'[\\/:*?"<>|\r\n\t]')
+BAD_TAG = re.compile(r"[^\w\u4e00-\u9fa5/\-]")
+
+
+# ---------------------------------------------------------------- 基础工具
+
+def normalize_frontmatter(lines):
+    """把用户手改坏的 frontmatter 模板拉直。
+
+    常见坏法：从 JSON/py 里连方括号一起复制（"[up:" / "date: {date}]"），
+    或列表项前面那两个空格被吃掉（- "[[{parent}]]" 会被当成顶层 key）。
+    返回 (新列表, 是否改动过)。
+    """
+    out, changed = [], False
+    for raw in (lines or []):
+        t = str(raw)
+        head = t.rstrip()
+        if head.endswith("]") and not head.endswith('"]'):
+            t = head[:-1]
+            changed = True
+        if t.lstrip().startswith("[") and len(t.strip()) > 1:
+            i = t.index("[")
+            t = t[:i] + t[i + 1:]
+            changed = True
+        if re.match(r"^\s*-\s", t) and not t.startswith("  - "):
+            t = "  " + t.lstrip()
+            changed = True
+        out.append(t)
+    return out, changed
+
+
+def load_config(script_dir):
+    """只认 DEFAULT_CONFIG 里有的键，其余忽略（旧版配置残留不会报错）。"""
+    path = os.path.join(script_dir, "koodo2ob.json")
+    cfg = json.loads(json.dumps(DEFAULT_CONFIG, ensure_ascii=False))
+    if os.path.exists(path):
+        try:
+            with open(path, encoding="utf-8") as f:
+                user = json.load(f)
+            for k, v in user.items():
+                if k not in cfg:
+                    continue
+                if isinstance(cfg[k], dict) and isinstance(v, dict):
+                    if k == "book_overrides":
+                        cfg[k] = v
+                    elif k == "tag_presets":
+                        # 默认的几套做底，json 里新增的预设也保留（名字随便起）
+                        for pname, pm in v.items():
+                            if not isinstance(pm, dict):
+                                continue
+                            base = dict(cfg[k].get(pname) or {})
+                            base.update(pm)
+                            cfg[k][pname] = base
+                    else:
+                        cfg[k].update(v)
+                else:
+                    cfg[k] = v
+        except Exception as e:
+            print(f"[!] koodo2ob.json 读不动，用默认值：{e}")
+    # 属性升级：老配置里只写了 up 的，补上 book / highlights / date
+    # book_link 老值（{bookKey}.epub）换成 Koodo 原书链接
+    if (cfg.get("book_link") or "").strip() == "{bookKey}.epub":
+        cfg["book_link"] = DEFAULT_CONFIG["book_link"]
+        print("[i] book 链接改成 koodo-reader://open-book?bookKey=xxx")
+
+    fm_fixed, fm_changed = normalize_frontmatter(cfg.get("frontmatter"))
+    if fm_changed:
+        cfg["frontmatter"] = fm_fixed
+        print("[i] 属性模板有方括号/缩进问题，已自动修正：")
+        for ln in fm_fixed:
+            print("      " + ln)
+
+    OLD_FM = ["up:", '  - "[[{parent}]]"']
+    fm_old_book = 'book: "[[{booklink}]]"'
+    fm_new_book = 'book: "{booklink}"'
+    fmn = list(cfg.get("frontmatter") or [])
+    # 上一版（有 book/highlights/date、没有 jump）→ 补上 jump
+    prev_fm = ["up:", '  - "[[{parent}]]"', fm_new_book,
+               "highlights: {count}", "date: {date}"]
+    if fmn == prev_fm:
+        fmn = list(DEFAULT_CONFIG["frontmatter"])
+        cfg["frontmatter"] = fmn
+        print("[i] 属性加了一行 jump（跳到本章那条链接）")
+    if fm_old_book in fmn:
+        fmn[fmn.index(fm_old_book)] = fm_new_book
+        cfg["frontmatter"] = fmn
+        print("[i] book 属性改成 Koodo 原书链接（不再用 [[]]）")
+    if list(cfg.get("frontmatter") or []) == OLD_FM:
+        cfg["frontmatter"] = list(DEFAULT_CONFIG["frontmatter"])
+        print("[i] 属性升级：在 up 后面补了 book / highlights / date")
+
+    # 书级预设名失效时回落到全局，免得静默不染色
+    good = set(cfg["tag_presets"])
+    # 旧配置里的 色/黄、c/yellow 这类标签，斜杠和中文在 Obsidian 的 cm-tag-* 类名里
+    # 选不中（CSS 一辈子不生效），这里一次性迁移成连字符版本
+    def _bad(t):
+        # 只把中文标签判为坏：Obsidian 的 cm-tag-* 会抹掉非 ASCII；
+        # 斜杠是合法的嵌套标签写法，不判坏。
+        return (not t) or any(ord(c) > 127 for c in t)
+
+    for pname, dmap in DEFAULT_CONFIG["tag_presets"].items():
+        cur = cfg["tag_presets"].get(pname) or {}
+        migrated = 0
+        for hexv, dv in dmap.items():
+            if hexv not in cur:
+                cur[hexv] = dv          # 缺的颜色补上默认
+            elif _bad(cur[hexv]):
+                cur[hexv] = dv          # 中文标签染不上色，换成默认
+                migrated += 1
+            # 显式填空串 = 这一色不要标签，保留用户意图
+        # 上一版短暂用过的 c-yellow 写法，改回嵌套的 c/yellow
+        if pname == "color":
+            fixed = 0
+            for hexv, val in list(cur.items()):
+                if isinstance(val, str) and re.fullmatch(r"c-(yellow|blue|green|pink)", val):
+                    cur[hexv] = "c/" + val[2:]
+                    fixed += 1
+            if fixed:
+                print(f"[i] {fixed} 个颜色标签改回嵌套写法 c/xxx（标签面板里能收起）")
+        if migrated and pname == "color":
+            if migrated:
+                print(f"[i] {migrated} 个中文颜色标签已迁移成 c/xxx（中文在 CSS 里选不中）")
+        cfg["tag_presets"][pname] = cur
+    for bn, ov in list((cfg.get("book_overrides") or {}).items()):
+        if not isinstance(ov, dict):
+            continue
+        p = ov.get("tag_preset")
+        if not p:
+            continue
+        if p == "color_ascii":
+            # 已并入 color：保留「只按颜色、不要语义」的意图，别退回 semantic
+            ov["tag_preset"] = "color"
+            print(f"[i] 《{bn}》的 color_ascii 已并入 color（依旧只按颜色）")
+        elif p not in good:
+            print(f"[i] 《{bn}》原来指定了已移除的预设 {p!r}，改用 {cfg.get('tag_preset')}")
+            ov.pop("tag_preset", None)
+    if cfg.get("tag_preset") not in good:
+        cfg["tag_preset"] = next(iter(good), "semantic")
+    return cfg, path
+
+
+def save_config(cfg, path):
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(cfg, f, ensure_ascii=False, indent=2)
+
+
+def ask(prompt, default=""):
+    try:
+        s = input(f"{prompt}" + (f" [{default}]" if default else "") + "：").strip()
+    except EOFError:
+        s = ""
+    return s or default
+
+
+WIN_RESERVED = ({"con", "prn", "aux", "nul"}
+                | {f"com{i}" for i in range(1, 10)}
+                | {f"lpt{i}" for i in range(1, 10)})
+
+
+def safe_name(s, limit=80):
+    s = BAD_FS.sub(" ", s or "").strip()
+    s = re.sub(r"\s+", " ", s)
+    s = s[:limit].rstrip(" .") or "未命名"
+    if s.lower() in WIN_RESERVED:      # CON.md / NUL.md 这类在 Windows 上写不进去
+        s = "_" + s
+    return s
+
+
+def fit_name(folder, name, limit=250):
+    """整条路径快超 Windows 260 时，把文件名按剩余空间截短"""
+    if len(os.path.join(folder, name)) <= limit:
+        return name
+    room = limit - len(os.path.join(folder, "")) - 3
+    room = max(12, room)
+    base = name[:-3] if name.lower().endswith(".md") else name
+    return base[:room].rstrip(" .") + ".md"
+
+
+def make_tag(s):
+    s = (s or "").strip().lstrip("#")
+    s = BAD_TAG.sub("-", s)
+    s = re.sub(r"-{2,}", "-", s).strip("-")
+    return s
+
+
+def split_tags(raw):
+    """Koodo 一个字段里可能挤了好几个标签，用逗号分隔"""
+    out = []
+    for part in re.split(r"[,，;；]", raw or ""):
+        t = make_tag(part)
+        if t and t not in out:
+            out.append(t)
+    return out
+
+
+def hexn(h):
+    return (h or "").strip().upper()
+
+
+def collect_files(src):
+    if os.path.isfile(src):
+        return [src]
+    out = []
+    for root, _, files in os.walk(src):
+        for fn in files:
+            if fn.lower().endswith(".json"):
+                out.append(os.path.join(root, fn))
+    return sorted(out)
+
+
+def parse_range(rec):
+    """(字符起点, 字符终点, 页码)；PDF 只有 page，epub 只有 characterRange"""
+    try:
+        d = json.loads(rec["range"])
+    except Exception:
+        return 0, 0, None
+    r = d.get("characterRange") or {}
+    page = d.get("page")
+    try:
+        page = int(page) if page is not None else None
+    except (TypeError, ValueError):
+        page = None
+    try:
+        return int(r.get("start") or 0), int(r.get("end") or 0), page
+    except (TypeError, ValueError):
+        return 0, 0, page
+
+
+def soft(text):
+    """保留单换行（渲染成软换行），多换行压成一个，避免拆成多段"""
+    text = text.replace("\r", "")
+    text = re.sub(r"[ \t]+\n", "\n", text)
+    text = re.sub(r"\n{2,}", "\n", text)
+    return text.strip()
+
+
+BLOCK_START = re.compile(r"^(\s*)([#>\-*+]|\d+[.)])(\s|$)")
+
+
+def escape_block_starts(text):
+    """正文里以 markdown 块语法开头的行会被解析成标题/列表/引用，加反斜杠保住它"""
+    out = []
+    for line in text.split("\n"):
+        m = BLOCK_START.match(line)
+        if m:
+            line = m.group(1) + "\\" + line[len(m.group(1)):]
+        out.append(line)
+    return "\n".join(out)
+
+
+def load_records(src):
+    recs, seen, skipped = [], set(), defaultdict(int)
+    for path in collect_files(src):
+        try:
+            with open(path, encoding="utf-8") as f:
+                data = json.load(f)
+        except Exception as e:
+            print(f"[!] 跳过 {os.path.basename(path)}：{e}")
+            continue
+        if not isinstance(data, list):
+            continue
+        for raw in data:
+            if not isinstance(raw, dict):
+                continue
+            key = raw.get("key")
+            if not key or key in seen:
+                continue
+            seen.add(key)
+            typ = (raw.get("type") or "text").lower()
+            text = raw.get("text") or ""
+            if typ not in ("text", "markdown") or not text.strip():
+                skipped[typ or "empty"] += 1
+                continue
+            s, e, page = parse_range(raw)
+            cfi = {}
+            try:
+                cfi = json.loads(raw.get("cfi") or "{}")
+            except Exception:
+                pass
+            recs.append({
+                "key": key,
+                "bookKey": raw.get("bookKey") or "",
+                "bookName": raw.get("bookName") or "未命名",
+                "chapter": raw.get("chapter") or "",
+                "chapterIndex": int(raw.get("chapterIndex") or 0),
+                "date": (raw.get("date") or "").strip(),
+                "docCfi": int(cfi.get("chapterDocIndex") or 0),
+                "text": soft(text),
+                "notes": soft(raw.get("notes") or ""),
+                "tag": raw.get("tag") or "",
+                "color": hexn(raw.get("color")),
+                "style": (raw.get("styleType") or "background").lower(),
+                "start": s,
+                "end": e,
+                "page": page,
+            })
+    if skipped:
+        print("[i] 跳过非文本标注：" + "，".join(f"{k}×{v}" for k, v in sorted(skipped.items())))
+    return recs
+
+
+# ---------------------------------------------------------------- epub 目录
+
+TAG_RE = re.compile(r"<[^>]+>")
+HEAD_RE = re.compile(r"<h([1-6])\b[^>]*>(.*?)</h\1>", re.S | re.I)
+BLOCK_RE = re.compile(r"<(p|div|br|h[1-6]|li|tr|blockquote)\b", re.I)
+WS_RE = re.compile(r"[\s\u3000]+")
+
+CN_NUM = {"零": 0, "一": 1, "二": 2, "两": 2, "三": 3, "四": 4, "五": 5,
+          "六": 6, "七": 7, "八": 8, "九": 9}
+
+
+def cn2int(s):
+    """一 / 十一 / 二十三 → 1 / 11 / 23"""
+    if not s:
+        return None
+    if s.isdigit():
+        return int(s)
+    total, section = 0, 0
+    for ch in s:
+        if ch in CN_NUM:
+            section = CN_NUM[ch]
+        elif ch == "十":
+            section = (section or 1) * 10
+            total += section
+            section = 0
+        elif ch == "百":
+            section = (section or 1) * 100
+            total += section
+            section = 0
+        else:
+            return None
+    return total + section
+
+
+CN_CHAPTER = re.compile(r"^第\s*([0-9]+|[零一二两三四五六七八九十百]+)\s*(?:部分|[章节節回卷部篇])")
+EN_CHAP = re.compile(r"^(?:chapter|chap\.?)\s*([0-9]+)", re.I)
+DEC_TITLE = re.compile(r"^([0-9]+(?:\.[0-9]+)+)\s*")
+DEC_SPACED = re.compile(r"^([0-9]+(?:\s*[.．]\s*[0-9]+)+)\s*[.、]?\s*")
+LEAD_NUM = re.compile(r"^([0-9]{1,3})[\s、．.]+(?=\S)")
+BARE_NUM = re.compile(r"^([0-9]{1,3})$")
+TRIM = " 、．.:：,，"
+
+
+def split_num(title):
+    """'第一章 理论是什么?' → ('1','理论是什么?')；'01 睡吧' → ('01','睡吧')"""
+    t = (title or "").strip()
+    m = CN_CHAPTER.match(t)
+    if m:
+        n = cn2int(m.group(1))
+        if n is not None:
+            return str(n), (t[m.end():].strip(TRIM) or t)
+    m = DEC_SPACED.match(t)              # "2. 3 标题" → "2.3"
+    if m:
+        num = re.sub(r"\s+", "", m.group(1))
+        return num, (t[m.end():].strip(TRIM) or t)
+    for pat in (EN_CHAP, DEC_TITLE, LEAD_NUM):
+        m = pat.match(t)
+        if m:
+            return m.group(1), (t[m.end():].strip(TRIM) or t)
+    m = BARE_NUM.match(t)
+    if m:
+        return m.group(1), t
+    return None, t
+
+
+def html_text(raw):
+    raw = re.sub(r"(?is)<(script|style)\b.*?</\1>", "", raw)
+    raw = BLOCK_RE.sub("\n<", raw)
+    raw = TAG_RE.sub("", raw)
+    raw = _html.unescape(raw)
+    raw = raw.replace("\u3000", " ")
+    raw = re.sub(r"[ \t]*\n[ \t]*", "\n", raw)
+    raw = re.sub(r"\n{2,}", "\n", raw)
+    return raw.strip()
+
+
+def _clean(s):
+    s = TAG_RE.sub("", s)
+    s = _html.unescape(s)
+    return WS_RE.sub(" ", s).strip()
+
+
+class _Norm:
+    """去掉全部空白后的文本 + 回原坐标的映射，标题里带换行也能定位。"""
+
+    def __init__(self, text):
+        self.buf, self.map = [], []
+        for i, ch in enumerate(text):
+            if not ch.isspace() and ch != "\u3000":
+                self.buf.append(ch)
+                self.map.append(i)
+        self.s = "".join(self.buf)
+
+    def idx(self, orig_pos):
+        lo = bisect.bisect_left(self.map, orig_pos)
+        return lo
+
+
+def doc_headings(raw):
+    """(纯文本, [{'level','text','pos'}]) —— pos 是纯文本里的偏移"""
+    text = html_text(raw)
+    n = _Norm(text)
+    out, cursor = [], 0
+    for m in HEAD_RE.finditer(raw):
+        name = _clean(m.group(2))
+        if not name:
+            continue
+        nd = WS_RE.sub("", name)
+        i = n.s.find(nd, cursor)
+        if i < 0:
+            i = n.s.find(nd)
+        if i < 0:
+            continue
+        out.append({"level": int(m.group(1)), "text": name, "pos": n.map[i]})
+        cursor = i + len(nd)
+    return text, out
+
+
+def find_book_file(book_dir, key):
+    if not book_dir or not os.path.isdir(book_dir):
+        return None
+    for ext in (".epub", ".pdf", ".mobi", ".azw3", ".txt"):
+        p = os.path.join(book_dir, key + ext)
+        if os.path.exists(p):
+            return p
+    return None
+
+
+def read_opf(z):
+    name = next((n for n in z.namelist() if n.endswith(".opf")), None)
+    if not name:
+        return "", []
+    xml = z.read(name).decode("utf-8", "ignore")
+    base = os.path.dirname(name)
+    m = re.search(r"<dc:title[^>]*>(.*?)</dc:title>", xml, re.S)
+    title = _clean(m.group(1)) if m else ""
+    ids = [m.group(1) for m in re.finditer(r'<itemref[^>]*idref="([^"]+)"', xml)]
+    href = {}
+    for m in re.finditer(r"<item\b[^>]*>", xml):
+        tag = m.group(0)
+        i = re.search(r'id="([^"]+)"', tag)
+        h = re.search(r'href="([^"]+)"', tag)
+        if i and h:
+            href[i.group(1)] = h.group(1)
+    order = [os.path.join(base, href[i]).replace("\\", "/") for i in ids if i in href]
+    return title, order
+
+
+class Node:
+    __slots__ = ("level", "title", "num", "rest", "doc", "pos", "parent",
+                 "children", "recs", "idx", "file", "has_recs")
+
+    def __init__(self, level, title, doc, pos):
+        self.level, self.title, self.doc, self.pos = level, title, doc, pos
+        n, rest = split_num(title)
+        self.num, self.rest = n, rest
+        self.parent, self.children, self.recs = None, [], []
+        self.idx, self.file, self.has_recs = 0, None, False
+
+    def __repr__(self):
+        return f"<Node L{self.level} {self.title!r}>"
+
+
+NCX_NS = {"n": "http://www.daisy.org/z3986/2005/ncx/"}
+
+
+def _ncx_locate(z, order, base, href):
+    """NCX 的 src → (doc 序号, 该锚点在纯文本里的偏移)"""
+    file_part, _, anchor = (href or "").partition("#")
+    file_part = unquote(file_part.replace("\\", "/"))
+    path = ""
+    if file_part:
+        path = os.path.normpath(os.path.join(base, file_part)).replace("\\", "/")
+    di = None
+    for i, o in enumerate(order):
+        if path and o.lower() == path.lower():
+            di = i
+            break
+    if di is None and path:
+        # 目录层级不一致时退回按文件名匹配
+        b = os.path.basename(path).lower()
+        for i, o in enumerate(order):
+            if os.path.basename(o).lower() == b:
+                di = i
+                break
+    if di is None:
+        return None, 0
+    if not anchor:
+        return di, 0
+    try:
+        raw = z.read(order[di]).decode("utf-8", "ignore")
+    except Exception:
+        return di, 0
+    m = re.search(r'(?:id|name)\s*=\s*["\']' + re.escape(anchor) + r'["\']', raw)
+    if not m:
+        return di, 0
+    # 用同一套 html_text 换算偏移，和 h 标签的坐标保持同一坐标系
+    return di, len(html_text(raw[:m.start()]))
+
+
+def ncx_heads(z, order):
+    """没有 h 标签时，退回 toc.ncx 的 navPoint 层级。
+
+    返回和 h 标签一样的 [(doc, pos, level, title)]，所以后面的建树、
+    归属计算不用改。
+    """
+    names = [n for n in z.namelist() if n.lower().endswith(".ncx")]
+    if not names:
+        return []
+    ncx_name = names[0]
+    try:
+        root = ET.fromstring(z.read(ncx_name))
+    except Exception:
+        return []
+    nav = root.find("n:navMap", NCX_NS)
+    if nav is None:
+        return []
+    base = os.path.dirname(ncx_name)
+    out = []
+
+    def walk(parent, level):
+        for np_ in parent.findall("n:navPoint", NCX_NS):
+            lab = np_.find("n:navLabel/n:text", NCX_NS)
+            title = _clean(lab.text or "") if lab is not None else ""
+            src = np_.find("n:content", NCX_NS)
+            href = src.get("src") if src is not None else ""
+            if title:
+                doc, pos = _ncx_locate(z, order, base, href)
+                if doc is not None:
+                    out.append((doc, pos, level, title))
+            walk(np_, level + 1)
+
+    walk(nav, 1)
+    if not out:
+        return []
+
+    # 同一文档里好几条却都没锚点（= 位置都是 0），只能留第一条，
+    # 否则标注会全被判到最后一个节点上。
+    by_doc = defaultdict(list)
+    for e in out:
+        by_doc[e[0]].append(e)
+    cleaned = []
+    for doc, es in by_doc.items():
+        cleaned.extend(es[:1] if len(es) > 1 and all(p == 0 for _, p, _, _ in es) else es)
+    cleaned.sort(key=lambda x: (x[0], x[1]))
+    return cleaned
+
+
+_PDF_WARNED = set()
+
+
+def _no_window():
+    return 0x08000000 if os.name == "nt" else 0
+
+
+_CALIBRE_CACHE = {}
+
+
+def calibre_tool(name):
+    """找 Calibre 的附属命令（pdftohtml / ebook-convert）。返回路径或 None"""
+    if name in _CALIBRE_CACHE:
+        return _CALIBRE_CACHE[name]
+    cands = []
+    if name == "pdftohtml":
+        try:
+            from calibre.ebooks.pdf.pdftohtml import PDFTOHTML
+            cands.append(PDFTOHTML)
+        except Exception:
+            pass
+    exe = os.path.abspath(sys.executable or "")
+    exe_dir = os.path.dirname(exe)
+    ext = ".exe" if os.name == "nt" else ""
+    if "calibre" in exe.lower():
+        if name == "ebook-convert":
+            cands.append(os.path.join(exe_dir, "ebook-convert" + ext))
+        elif name == "pdftohtml":
+            cands.append(os.path.join(exe_dir, "app", "bin", "pdftohtml" + ext))
+    w = shutil.which(name)
+    if w:
+        cands.append(w)
+    if os.name == "nt":
+        for base in (r"C:\Program Files\Calibre2", r"C:\Program Files (x86)\Calibre2",
+                     os.path.expandvars(r"%LOCALAPPDATA%\Programs\Calibre2")):
+            if name == "ebook-convert":
+                cands.append(os.path.join(base, "ebook-convert.exe"))
+            elif name == "pdftohtml":
+                cands.append(os.path.join(base, "app", "bin", "pdftohtml.exe"))
+    else:
+        cands += ["/opt/calibre/" + name,
+                  "/Applications/calibre.app/Contents/MacOS/" + name]
+    for c in cands:
+        if c and os.path.exists(c):
+            _CALIBRE_CACHE[name] = c
+            return c
+    _CALIBRE_CACHE[name] = None
+    return None
+
+
+def pdf_outline_poppler(path):
+    """Calibre 自带 pdftohtml 只转第 1 页，输出 XML 末尾就带全书 <outline>。
+    返回 [(level, title, page)]；拿不到返回 []。"""
+    exe = calibre_tool("pdftohtml")
+    if not exe:
+        return []
+    try:
+        with tempfile.TemporaryDirectory(prefix="koodo2ob-pdf-") as td:
+            out = os.path.join(td, "toc.xml")
+            subprocess.run([exe, "-xml", "-i", "-q", "-f", "1", "-l", "1", path, out],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                           timeout=45, creationflags=_no_window())
+            if not os.path.exists(out):
+                return []
+            root = ET.parse(out).getroot()
+    except Exception:
+        return []
+    ol = root.find("outline")
+    if ol is None:
+        return []
+    res = []
+
+    def add_item(el, lv):
+        t = _clean("".join(el.itertext()))
+        try:
+            pg = int(el.get("page") or 0)
+        except (TypeError, ValueError):
+            pg = 0
+        if t:
+            res.append((lv, t, pg))
+
+    def walk(node, lv):
+        for el in node:
+            if el.tag == "item":
+                add_item(el, lv)
+            elif el.tag == "outline":
+                walk(el, lv + 1)
+
+    for el in ol:
+        if el.tag == "item":
+            add_item(el, 1)
+        elif el.tag == "outline":
+            walk(el, 2)
+    return res
+
+
+def load_pdf_toc(path):
+    """PDF：优先用 Calibre（poppler）取内嵌书签，没有 Calibre 再退回 PyMuPDF。
+    页号直接当「文档序号」，节内位置恒为 0 —— 和 epub 的 (doc, pos) 同构。"""
+    heads = []
+    for lv, title, pg in pdf_outline_poppler(path):
+        lv = max(1, min(6, int(lv)))
+        pg = max(0, int(pg))
+        heads.append((pg, 0, lv, title))
+    if not heads and pymupdf is not None:
+        try:
+            doc = pymupdf.open(path)
+            try:
+                raw = doc.get_toc(simple=True)
+            finally:
+                doc.close()
+            for item in raw or []:
+                if len(item) < 3:
+                    continue
+                lv, title, pg = item[0], _clean(str(item[1])), item[2]
+                if not title:
+                    continue
+                try:
+                    lv = max(1, min(6, int(lv)))
+                    pg = max(0, int(pg))
+                except (TypeError, ValueError):
+                    continue
+                heads.append((pg, 0, lv, title))
+        except Exception:
+            pass
+    if not heads:
+        if "pdf" not in _PDF_WARNED:
+            _PDF_WARNED.add("pdf")
+            print("[!] 这本 PDF 没有书签，或没有可用的 Calibre / PyMuPDF；退回按 Koodo 章节分组")
+        return None
+    return {"order": [], "heads": heads, "cache": {}, "title": "",
+            "path": path, "from": "pdf"}
+
+
+def convert_to_epub(path):
+    """mobi / azw3 → 临时目录里的 epub（按大小+时间缓存），不碰 Koodo 书库"""
+    exe = calibre_tool("ebook-convert")
+    if not exe:
+        print("[!] 没找到 Calibre 的 ebook-convert，mobi/azw3 读不了目录")
+        return None
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    cdir = os.path.join(tempfile.gettempdir(), "koodo2ob-cache")
+    try:
+        os.makedirs(cdir, exist_ok=True)
+    except OSError:
+        return None
+    stem = os.path.splitext(os.path.basename(path))[0]
+    out = os.path.join(cdir, f"{stem}-{st.st_size}-{int(st.st_mtime)}.epub")
+    if os.path.exists(out) and zipfile.is_zipfile(out):
+        return out
+    try:
+        r = subprocess.run([exe, path, out], stdout=subprocess.DEVNULL,
+                           stderr=subprocess.PIPE, timeout=600,
+                           creationflags=_no_window())
+    except Exception as e:
+        print(f"[!] 转 epub 失败（{os.path.basename(path)}）：{e}")
+        return None
+    if r.returncode != 0 or not os.path.exists(out) or not zipfile.is_zipfile(out):
+        print(f"[!] 转 epub 失败（{os.path.basename(path)}）："
+              f"{r.stderr.decode('utf-8', 'ignore')[:160]}")
+        return None
+    return out
+
+
+def load_epub_toc(path):
+    try:
+        z = zipfile.ZipFile(path)
+    except Exception:
+        return None
+    title, order = read_opf(z)
+    heads, cache = [], {}
+    prev_doc = None
+    for di, href in enumerate(order):
+        if href not in z.namelist():
+            continue
+        try:
+            raw = z.read(href).decode("utf-8", "ignore")
+        except Exception:
+            continue
+        text, hs = doc_headings(raw)
+        cache[di] = text
+        for h in hs:
+            # 跨文档的首标题和上一条同级同名 → 多半是页眉/书名重复，跳过
+            if (heads and di != prev_doc and heads[-1][2] == h["level"]
+                    and heads[-1][3] == h["text"] and heads[-1][0] == prev_doc):
+                continue
+            heads.append((di, h["pos"], h["level"], h["text"]))
+        prev_doc = di
+    kind = "h"
+    if not heads:
+        heads = ncx_heads(z, order)
+        kind = "ncx"
+    if not heads:
+        return None
+    return {"order": order, "heads": heads, "cache": cache,
+            "title": title, "path": path, "from": kind}
+
+
+def load_toc(book_dir, key):
+    """返回 {'order','heads','cache','title'}；拿不到就 None"""
+    path = find_book_file(book_dir, key)
+    if not path:
+        return None
+    low = path.lower()
+    if low.endswith(".epub"):
+        return load_epub_toc(path)
+    if low.endswith(".pdf"):
+        return load_pdf_toc(path)
+    if low.endswith((".mobi", ".azw3")):
+        ep = convert_to_epub(path)
+        if ep:
+            return load_epub_toc(ep)
+        return None
+    return None
+
+
+def build_nodes(toc):
+    """层级树 + 平铺表"""
+    flat, roots, stack = [], [], []
+    for doc, pos, level, title in toc["heads"]:
+        n = Node(level, title, doc, pos)
+        while stack and stack[-1].level >= level:
+            stack.pop()
+        if stack:
+            n.parent = stack[-1]
+            stack[-1].children.append(n)
+        else:
+            roots.append(n)
+        stack.append(n)
+        flat.append(n)
+    return roots, flat
+
+
+def assign_records(flat, toc, recs):
+    """把每条标注挂到具体小节；返回 (命中数, 没落位的列表)"""
+    keys = [(n.doc, n.pos) for n in flat]
+    texts = {di: _Norm(t) for di, t in toc["cache"].items()}
+    hit, miss = 0, []
+    for r in recs:
+        needle = WS_RE.sub("", r["text"])
+        if not needle:
+            miss.append(r)
+            continue
+        placed = None
+        order = [r["chapterIndex"], r["docCfi"]]
+        for di in order:
+            if di in texts:
+                i = texts[di].s.find(needle)
+                if i >= 0:
+                    placed = (di, texts[di].map[i])
+                    break
+        if placed is None and len(needle) > 12:
+            short = needle[:12]
+            for di in order:
+                if di in texts:
+                    i = texts[di].s.find(short)
+                    if i >= 0:
+                        placed = (di, texts[di].map[i])
+                        break
+        if placed is None:
+            miss.append(r)
+            continue
+        doc, pos = placed
+        r["_doc"] = doc
+        j = bisect.bisect_right(keys, (doc, pos)) - 1
+        if j < 0:
+            # 在第一个标题之前：挂到第一章
+            node = flat[0]
+        else:
+            node = flat[j]
+        node.recs.append(r)
+        hit += 1
+    return hit, miss
+
+
+def assign_pdf_records(flat, recs):
+    """PDF 落位：先按 chapter 标题对目录，对不上再按页码落在哪一节。
+
+    Koodo 对 PDF 的 chapter 字段就是它读到的 outline 标题，和 pymupdf 的
+    get_toc() 文本基本一字不差，所以标题比对是主路径；
+    页码只是兜底（不同 PDF 的页码基准偶尔差一页）。
+    """
+    by_title = defaultdict(list)
+    for n in flat:
+        by_title[WS_RE.sub("", n.title).lower()].append(n)
+    ordered = sorted(flat, key=lambda n: (n.doc, n.pos))
+    pages = [n.doc for n in ordered]
+
+    hit, miss = 0, []
+    for r in recs:
+        ch = WS_RE.sub("", (r.get("chapter") or "")).lower()
+        page = r.get("page")
+        node = None
+        cands = by_title.get(ch) if ch else None
+        if cands:
+            # 同名小节有好几个时，取页码最近的那个
+            node = cands[0] if len(cands) == 1 else min(
+                cands, key=lambda n: abs(n.doc - (page if page is not None else n.doc)))
+        if node is None and page is not None and ordered:
+            j = bisect.bisect_right(pages, page) - 1
+            node = ordered[max(0, j)]
+        if node is None:
+            miss.append(r)
+            continue
+        node.recs.append(r)
+        hit += 1
+    return hit, miss
+
+
+def number_nodes(roots):
+    """编号：有「第X章」就用书里的号；没有就空着；子节用 父号.序号"""
+    def walk(node, parent_num, seq):
+        if node.num is None:
+            node.num = f"{parent_num}.{seq}" if parent_num else None
+        node.has_recs = bool(node.recs)
+        for i, c in enumerate(node.children, 1):
+            walk(c, node.num if node.num is not None else "", i)
+            if c.has_recs:
+                node.has_recs = True
+
+    for r in roots:
+        walk(r, "", 0)
+
+
+def index_nodes(roots):
+    """给每个节点一个显示行号（菜单里选章用）"""
+    flat = []
+    for r in roots:
+        _walk_idx(r, flat)
+    return flat
+
+
+def _walk_idx(n, flat):
+    n.idx = len(flat) + 1
+    flat.append(n)
+    for c in n.children:
+        _walk_idx(c, flat)
+
+
+# ---------------------------------------------------------------- 二次高亮
+
+def contains(a, b):
+    if a is b:
+        return False
+    # 不同文档的 characterRange 各算各的，不能直接比大小
+    da, db = a.get("_doc"), b.get("_doc")
+    if da is not None and db is not None and da != db:
+        return False
+    if (a["end"] - a["start"]) <= (b["end"] - b["start"]):
+        return False
+    if not (a["start"] - TOL <= b["start"] and b["end"] <= a["end"] + TOL):
+        return False
+    bt = b["text"].strip()
+    return len(bt) >= 2 and bt in a["text"] and bt != a["text"].strip()
+
+
+def build_tree(recs):
+    parent_of = {}
+    for b in recs:
+        cands = [a for a in recs if contains(a, b)]
+        if cands:
+            parent_of[b["key"]] = min(cands, key=lambda a: a["end"] - a["start"])
+    children = defaultdict(list)
+    for b in recs:
+        p = parent_of.get(b["key"])
+        if p:
+            children[p["key"]].append(b)
+    roots = [r for r in recs if r["key"] not in parent_of]
+    return roots, children
+
+
+def find_occurrence(hay, needle, approx):
+    idxs, i = [], hay.find(needle)
+    while i != -1:
+        idxs.append(i)
+        i = hay.find(needle, i + 1)
+    if not idxs:
+        return -1
+    return min(idxs, key=lambda x: abs(x - approx))
+
+
+def mark_wrap(s, cfg):
+    """二次高亮的外壳：原生 == 还是行内 <mark>"""
+    if (cfg.get("nested_mark") or "==").lower() == "mark":
+        return f"<mark>{s}</mark>"
+    return f"=={s}=="
+
+
+def wrap_highlights(text, kids, cfg):
+    marks = []
+    for kid in kids:
+        seg = kid["text"].strip()
+        off = find_occurrence(text, seg, kid["start"])
+        if off < 0:
+            continue
+        emo = cfg["underline_emoji"].get(kid["color"], "")
+        marks.append((off, off + len(seg), emo))
+    marks.sort(reverse=True)
+    for s, e, emo in marks:
+        text = text[:s] + mark_wrap(f"{emo}{text[s:e]}", cfg) + text[e:]
+    return text
+
+
+# ---------------------------------------------------------------- 渲染
+
+def render_records(recs, cfg):
+    roots, children = build_tree(recs)
+    roots.sort(key=lambda r: (r["start"], r["end"]))
+    gap = max(0, int(cfg.get("para_gap", 1)))
+    preset = cfg.get("_preset") or cfg.get("tag_preset", "semantic")
+    names = cfg["tag_presets"].get(preset, {})
+    out, count, seen_tags = [], 0, []
+
+    for rec in roots:
+        kids = children.get(rec["key"], [])
+        raw_text = (rec.get("text") or "").strip()
+        body = wrap_highlights(raw_text, kids, cfg) if raw_text else ""
+        if body and cfg.get("escape_leading", True):
+            body = escape_block_starts(body)
+
+        tags = []
+        if cfg.get("keep_koodo_tags", True):
+            for t in split_tags(rec.get("tag") or ""):
+                for pre in cfg.get("koodo_tag_strip") or []:
+                    if pre and t.startswith(pre):
+                        t = t[len(pre):]
+                t = make_tag(t)
+                if t and t not in tags:
+                    tags.append(t)
+        ctag = names.get(rec["color"], "")
+        if ctag:
+            tags = ([ctag] + tags) if cfg.get("tag_order") == "color_first" else (tags + [ctag])
+
+        if body:
+            # 孤立的二次高亮（父段没导出来）：整段包成高亮，别让它变成普通正文
+            if rec["style"] == "underline" and not rec["tag"]:
+                emo = cfg["underline_emoji"].get(rec["color"], "")
+                if not body.startswith("==") and not body.startswith("<mark>"):
+                    body = mark_wrap(f"{emo}{body}", cfg)
+            if tags:
+                body = body + " " + " ".join("#" + t for t in tags)
+                for t in tags:
+                    if t not in seen_tags:
+                        seen_tags.append(t)
+            out.append(body)
+            out.extend([""] * gap)
+            count += 1
+
+        notes = []
+        if rec.get("notes"):
+            notes.append(rec["notes"])
+        for kid in sorted(kids, key=lambda r: r["start"]):
+            if kid.get("notes"):
+                notes.append(kid["notes"])
+        if notes and not body and tags:
+            # 没有划线原文、只有批注：标签跟批注同一行，别丢
+            first = cfg["note_prefix"] + notes[0] + " " + " ".join("#" + t for t in tags)
+            notes[0] = first[len(cfg["note_prefix"]):]
+        for n in notes:
+            out.append(cfg["note_prefix"] + n)
+            out.extend([""] * gap)
+        if notes and not body:
+            count += 1
+            for t in tags:
+                if t not in seen_tags:
+                    seen_tags.append(t)
+
+    return "\n".join(out).rstrip(), count, seen_tags
+
+
+def subtree_blocks(node, cfg, base_level):
+    """该节点自有内容 + 未单独成文件的子节（按相对层级出标题）"""
+    blocks, count, tags = [], 0, []
+    if node.recs:
+        body, c, t = render_records(node.recs, cfg)
+        if body:
+            blocks.append(body)
+            count += c
+            tags.extend(t)
+    for ch in node.children:
+        if ch.file or not ch.has_recs:
+            continue
+        inner, c, t = subtree_blocks(ch, cfg, base_level)
+        if not inner:
+            continue
+        lvl = min(6, max(1, ch.level - base_level + 1))
+        blocks.append("#" * lvl + " " + ch.title)
+        blocks.extend(inner)
+        count += c
+        tags.extend(t)
+    return blocks, count, tags
+
+
+class _Soft(dict):
+    def __missing__(self, k):
+        return ""
+
+
+def fill(tpl, ctx):
+    try:
+        return tpl.format_map(_Soft(ctx))
+    except Exception:
+        return tpl
+
+
+def render_frontmatter(cfg, ctx):
+    lines = cfg.get("frontmatter") or []
+    if not lines:
+        return ""
+    out = []
+    for ln in lines:
+        # 跳转链接取不到（这篇没有标注）就整行不写，别留个空属性
+        if "{jumplink}" in str(ln) and not ctx.get("jumplink"):
+            continue
+        out.append(fill(str(ln), ctx))
+    if not out:
+        return ""
+    return "---\n" + "\n".join(out) + "\n---\n"
+
+
+def write_file(path, content, dry=False, force=False, locked_key="koodo_locked"):
+    if os.path.exists(path):
+        try:
+            with open(path, encoding="utf-8") as f:
+                old = f.read()
+        except UnicodeDecodeError:
+            old = ""          # 不是 UTF-8（手改后存成 GBK 之类）：当新文件重写
+        if re.search(rf"^{locked_key}:\s*true", old, re.M):
+            return "locked"
+        if old == content and not force:
+            return "unchanged"
+        status = "updated"
+    else:
+        status = "created"
+    if dry:
+        return "would-" + status
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8", newline="\n") as f:
+        f.write(content)
+    return status
+
+
+# ---------------------------------------------------------------- 书目
+
+def group_by_book(recs):
+    """按「章节名」分组，不按 chapterIndex。
+
+    Koodo 的 chapterIndex 是拍平的小节序号，同一章会被拆成 13、14、15…，
+    但 chapter 字段是章名。按名字合并，才是一个章节一个文件。
+    """
+    books = defaultdict(dict)
+    for r in recs:
+        bk = r["bookKey"] or r["bookName"]
+        name = (r["chapter"] or "").strip() or "(无章节名)"
+        g = books[bk].get(name)
+        if g is None:
+            books[bk][name] = {"idx": r["chapterIndex"], "recs": [r]}
+        else:
+            g["idx"] = min(g["idx"], r["chapterIndex"])
+            g["recs"].append(r)
+    names = {}
+    for r in recs:
+        names[r["bookKey"] or r["bookName"]] = r["bookName"]
+    return books, names
+
+
+def fallback_nodes(books, bk):
+    """没有 epub 时：一章一文件，退回老逻辑"""
+    groups = sorted(books[bk].items(), key=lambda kv: kv[1]["idx"])
+    roots = []
+    for name, g in groups:
+        n = Node(1, name, 0, g["idx"])
+        n.recs = g["recs"]
+        roots.append(n)
+    return roots
+
+
+def prepare_book(books, names, bk, cfg):
+    """返回 (roots, flat, mode)；mode: toc / fallback"""
+    if cfg.get("use_toc", True):
+        toc = load_toc(cfg.get("book_dir"), bk)
+        if toc:
+            roots, flat = build_nodes(toc)
+            recs = [r for g in books[bk].values() for r in g["recs"]]
+            if toc.get("from") == "pdf":
+                hit, miss = assign_pdf_records(flat, recs)
+            else:
+                hit, miss = assign_records(flat, toc, recs)
+            if miss:
+                # 落不到小节的：按 Kodo 的章名找对应标题，再不行挂第一个
+                by_ch = {n.title.strip(): n for n in flat}
+                for r in miss:
+                    tgt = by_ch.get((r["chapter"] or "").strip()) or flat[0]
+                    tgt.recs.append(r)
+            number_nodes(roots)
+            index_nodes(roots)
+            return roots, flat, ("toc" if toc.get("from") == "h" else toc.get("from", "ncx"))
+    roots = fallback_nodes(books, bk)
+    for n in roots:
+        n.has_recs = bool(n.recs)
+    number_nodes(roots)
+    index_nodes(roots)
+    return roots, roots, "fallback"
+
+
+# ---------------------------------------------------------------- 菜单显示
+
+def show_tree(roots):
+    """打印带行号的目录树"""
+    flat = index_nodes(roots)
+    print()
+    seen = set()
+    for n in flat:
+        depth = 0
+        p = n.parent
+        while p:
+            depth += 1
+            p = p.parent
+        pad = "      " * depth
+        if n.recs:
+            mark = f"   {len(n.recs)} 条"
+        elif n.has_recs:
+            mark = f"   （含 {len(list(iter_subtree(n)))} 条）"
+        else:
+            mark = ""
+        print(f"  {n.idx:>3}  {pad}{'#' * min(n.level, 6)} {n.title}{mark}")
+    return flat
+
+
+def iter_subtree(n):
+    for c in n.recs:
+        yield c
+    for c in n.children:
+        yield from iter_subtree(c)
+
+
+def chapter_date(node):
+    """该文件所在顶层章（Koodo 的 h1）里最新的一条标注日期"""
+    root = node
+    while root.parent is not None:
+        root = root.parent
+    ds = [r["date"] for r in iter_subtree(root) if r.get("date")]
+    return max(ds) if ds else ""
+
+
+def first_note_key(node):
+    """该文件范围里、阅读顺序最靠前的那条标注的 key（用来跳回那一章）"""
+    rs = [r for r in iter_subtree(node) if r.get("key")]
+    if not rs:
+        return ""
+    rs.sort(key=lambda r: (r["chapterIndex"], r["start"]))
+    return rs[0]["key"]
+
+
+def _depth_of(n):
+    d = 0
+    p = n.parent
+    while p:
+        d += 1
+        p = p.parent
+    return d
+
+
+def pick_nodes(roots, depth, rows=26):
+    """方向键勾选：↑↓ 移动，空格 勾/取消，a 全选，c 清空，回车 生成。
+
+    勾上的单独成文件；没勾的子节会并进最近的上层文件。
+    不是真终端（比如管道/重定向）时返回 None，调用方退回输入式。
+    """
+    flat = index_nodes(roots)
+    if not flat:
+        return None
+    try:
+        import msvcrt
+    except Exception:
+        return None
+    if not sys.stdin.isatty():
+        return None
+
+    sel = {n.idx for n in flat if n.level <= depth and n.has_recs}
+    pos, lo = 0, 0
+    while True:
+        os.system("cls")
+        print("  ┌────────────────────────────────────────────────┐")
+        print("  │ ↑↓ 移动   空格 勾选/取消   a 全选   c 清空     │")
+        print("  │ 勾上的单独成文件；没勾的子节并进上层文件  回车 生成 │")
+        print("  └────────────────────────────────────────────────┘")
+        print()
+        lo = max(0, min(lo, len(flat) - rows)) if len(flat) > rows else 0
+        if pos < lo:
+            lo = pos
+        if pos >= lo + rows:
+            lo = pos - rows + 1
+        for i in range(lo, min(len(flat), lo + rows)):
+            n = flat[i]
+            d = _depth_of(n)
+            cur = "▶" if i == pos else " "
+            mark = "[x]" if n.idx in sel else "[ ]"
+            cnt = f"  {len(n.recs)}条" if n.recs else (
+                f"  含{len(list(iter_subtree(n)))}条" if n.has_recs else "")
+            room = 62 - d * 2
+            t = n.title
+            if len(t) > room:
+                t = t[:max(6, room - 1)] + "…"
+            if i == pos:
+                print(f" {cur}{mark} {'  ' * d}{t}{cnt}")
+            else:
+                print(f" {cur}{mark} {'  ' * d}{t}{cnt}")
+        if len(flat) > rows:
+            print(f"\n   第 {pos + 1} 行 / 共 {len(flat)} 行")
+        print(f"\n   已勾 {len(sel)} 个")
+
+        k = msvcrt.getch()
+        if k in (b"\xe0", b"\x00"):
+            k2 = msvcrt.getch()
+            if k2 in (b"H", b"K"):
+                pos = max(0, pos - 1)
+            elif k2 in (b"P", b"M"):
+                pos = min(len(flat) - 1, pos + 1)
+        elif k in (b"\r", b"\n"):
+            return sel
+        elif k == b"\x1b":
+            return None
+        elif k in (b" ", b"x"):
+            i = flat[pos].idx
+            sel.discard(i) if i in sel else sel.add(i)
+        elif k == b"a":
+            sel = {n.idx for n in flat if n.level <= depth and n.has_recs}
+        elif k == b"c":
+            sel = set()
+
+
+def mode_label(mode):
+    return {"toc": "epub 目录", "ncx": "epub 目录·NCX 兜底",
+            "pdf": "PDF 目录"}.get(mode, "Koodo 章节")
+
+
+def show_books(books, names):
+    items = sorted(books.items(), key=lambda kv: names[kv[0]])
+    for i, (bk, _) in enumerate(items, 1):
+        nb = len(books[bk])
+        total = sum(len(g["recs"]) for g in books[bk].values())
+        print(f"  {i}) {names[bk]}   {nb} 章 / {total} 条")
+    return items
+
+
+# ---------------------------------------------------------------- 菜单
+
+def pick(prompt, valid):
+    s = ask(prompt)
+    if not s:
+        return None
+    out = []
+    for part in re.split(r"[,，\s]+", s):
+        if part.isdigit() and 1 <= int(part) <= valid:
+            out.append(int(part) - 1)
+    return out or None
+
+
+def show_cfg_value(v):
+    if isinstance(v, list):
+        return "|".join(str(x) for x in v)
+    if isinstance(v, bool):
+        return "y" if v else "n"
+    return "" if v is None else str(v)
+
+
+def advanced(cfg):
+    """所有个人化的东西都能在这儿改，不用打开 json。"""
+    while True:
+        print("\n---------------- 高级设置 ----------------")
+        rows = [
+            ("frontmatter", "属性（用 | 分隔多行）"),
+            ("filename", "章文件名模板"),
+            ("book_folder", "书名文件夹（空=不建）"),
+            ("depth", "默认拆到第几级标号"),
+            ("use_toc", "读 epub 目录 y/n"),
+            ("book_dir", "Koodo 书库目录"),
+            ("note_prefix", "批注前缀"),
+            ("para_gap", "段落间空行数"),
+            ("tag_preset", "全局默认预设"),
+            ("tag_order", "标签顺序 color_first/user_first"),
+            ("keep_koodo_tags", "保留 Koodo 标签 y/n"),
+            ("koodo_tag_strip", "剥掉的标签前缀（逗号分隔）"),
+            ("nested_mark", "二次高亮外壳 == 或 mark"),
+            ("underline_emoji", "下划线表情"),
+            ("tag_presets", "颜色→标签映射"),
+        ]
+        for i, (k, label) in enumerate(rows, 1):
+            cur = cfg.get(k)
+            if k == "tag_presets":
+                cur = f"{len(cfg['tag_presets'])} 套：" + "、".join(cfg["tag_presets"])
+            elif k == "underline_emoji":
+                cur = " ".join(f"{v}" for v in cfg["underline_emoji"].values())
+            print(f"  {i:>2}) {label:<24} 现在：{show_cfg_value(cur)}")
+        print("   0) 返回")
+        s = ask("  改哪一项").strip()
+        if not s or s == "0":
+            return
+        if not s.isdigit() or not 1 <= int(s) <= len(rows):
+            continue
+        key, label = rows[int(s) - 1]
+
+        if key == "tag_presets":
+            for pname, mapping in cfg["tag_presets"].items():
+                print(f"\n  [{pname}]")
+                for hexv, tag in mapping.items():
+                    ans = ask(f"    {hexv} → ", tag)
+                    if ans:
+                        mapping[hexv] = ans
+            continue
+        if key == "underline_emoji":
+            print()
+            for hexv, emo in cfg["underline_emoji"].items():
+                ans = ask(f"    {hexv} → ", emo)
+                if ans:
+                    cfg["underline_emoji"][hexv] = ans
+            continue
+
+        cur = cfg.get(key)
+        raw = ask(f"  {label}", show_cfg_value(cur))
+        if raw == show_cfg_value(cur):
+            continue
+        if key == "frontmatter":
+            cfg[key] = [x.strip() for x in raw.split("|") if x.strip()]
+        elif key == "koodo_tag_strip":
+            cfg[key] = [x.strip() for x in raw.split(",") if x.strip()]
+        elif key in ("para_gap", "depth"):
+            cfg[key] = int(raw) if raw.isdigit() else 1
+        elif key in ("keep_koodo_tags", "use_toc"):
+            cfg[key] = raw.lower().startswith("y")
+        else:
+            cfg[key] = raw
+
+
+def menu(cfg, cfg_path, args):
+    print("=" * 56)
+    print(" Koodo → Obsidian  ·  章节笔记生成")
+    print("=" * 56)
+
+    src = args.src or cfg.get("src")
+    while True:
+        src = ask("\n[1/5] Koodo 导出的 JSON 文件夹", src)
+        if src and os.path.isdir(src):
+            break
+        print("  × 路径不存在，再来一次")
+    cfg["src"] = src
+
+    bd = cfg.get("book_dir")
+    if cfg.get("use_toc", True) and not (bd and os.path.isdir(bd)):
+        bd = ask("      Koodo 书库目录（读目录用）", bd)
+        if bd and os.path.isdir(bd):
+            cfg["book_dir"] = bd
+        else:
+            print("  ! 没书库目录，只能按 Koodo 的 chapter 分组（一章一文件，无层级）")
+            cfg["use_toc"] = False
+
+    recs = load_records(src)
+    if not recs:
+        sys.exit("[x] 这个文件夹里没有读到标注")
+    books, names = group_by_book(recs)
+    print(f"\n[i] 共 {len(recs)} 条标注，{len(books)} 本书")
+
+    print("\n[2/5] 要生成哪几本？（回车=全部）")
+    items = show_books(books, names)
+    idx = pick("  编号，逗号分隔", len(items))
+    chosen = [items[i] for i in idx] if idx else items
+
+    # 章节：逐本勾选（多本时以前会跳过这一步，导致选择被静默丢掉）
+    want_map = {}
+    depth = int(cfg.get("depth") or 1)
+    if ask("  要逐本勾选章节吗？(y/N，N=全部按默认拆)").lower().startswith("y"):
+        for bk, _ in chosen:
+            roots, flat, mode = prepare_book(books, names, bk, cfg)
+            print(f"\n《{names[bk]}》  "
+                  f"[{mode_label(mode)}]")
+            picked = pick_nodes(roots, depth)
+            if picked is None:
+                show_tree(roots)
+                raw = ask(f"  行号，逗号分隔；回车=按默认拆到第 {depth} 级")
+                picked = {int(x) for x in re.split(r"[,，\s]+", raw) if x.isdigit()} if raw else None
+                if picked:
+                    bad = picked - {n.idx for n in flat}
+                    if bad:
+                        print(f"  ! 这些行号不存在，已忽略：{sorted(bad)}")
+                    picked = (picked - bad) or None
+            if picked:
+                want_map[bk] = picked
+                print(f"  勾了 {len(picked)} 个：只生成这些，父章自动补上")
+            else:
+                print(f"  没勾 / 跳过，按默认拆到第 {depth} 级")
+
+    # 标签预设：按书记住，旧书用 color（色/黄…），新书用 semantic
+    ov = cfg.setdefault("book_overrides", {})
+    print("\n[3/5] 标签预设：" + " / ".join(cfg["tag_presets"])
+          + f"（全局默认 {cfg.get('tag_preset')}）")
+    for i, (bk, _) in enumerate(chosen, 1):
+        bn = names[bk]
+        cur = (ov.get(bn) or {}).get("tag_preset") or cfg.get("tag_preset")
+        print(f"    {i}) 《{bn}》 → {cur}")
+    s = ask("  要改哪本（编号，回车=不改）").strip()
+    if s.isdigit() and 1 <= int(s) <= len(chosen):
+        bn = names[chosen[int(s) - 1][0]]
+        newp = ask(f"  《{bn}》用哪套", (ov.get(bn) or {}).get("tag_preset") or cfg.get("tag_preset"))
+        if newp in cfg["tag_presets"]:
+            ov.setdefault(bn, {})["tag_preset"] = newp
+            print(f"  ✓ 已记住：《{bn}》→ {newp}")
+        else:
+            print("  × 没这套预设，跳过")
+
+    print("\n[4/5] 输出到哪个目录（库内相对路径，回车=沿用上次）")
+    out_dir = ask("  路径", args.out or cfg.get("out_dir"))
+    cfg["out_dir"] = out_dir
+
+    vault = args.vault or cfg.get("vault")
+    vault = ask("  Obsidian 库根目录", vault)
+    if not os.path.isdir(vault):
+        sys.exit(f"[x] 库目录不对：{vault}")
+    cfg["vault"] = vault
+
+    print("\n[5/5] 怎么跑？")
+    print("    1) 直接写入")
+    print("    2) 只预览，不写盘")
+    print("    3) 高级设置（属性、文件名、颜色映射…）")
+    mode = ask("  选", "1").strip()
+    if mode == "3":
+        advanced(cfg)
+        mode = ask("  现在怎么跑？1) 写入 2) 预览", "1").strip()
+    dry = (mode == "2")
+    save_config(cfg, cfg_path)
+
+    run(books, names, cfg, chosen, want_map, dry=dry, force=False)
+
+
+# ---------------------------------------------------------------- 生成
+
+def plan_nodes(roots, want, depth, create_empty=False):
+    """决定哪些节点单独成文件。want=None 时按 depth 自动选。
+
+    create_empty=False（默认）：没有任何高亮/批注的章节不生成文件；
+    create_empty=True：按 depth 选中的空章节也生成（只含 frontmatter）。
+    """
+    flat = index_nodes(roots)
+    if want:
+        sel = [n for n in flat if n.idx in want and (create_empty or n.has_recs)]
+        # 选中节点的祖先也要生成（只保留自有内容）
+        extra = {}
+        for n in sel:
+            p = n.parent
+            while p:
+                extra[id(p)] = p
+                p = p.parent
+        picked = [n for n in flat if n in sel or id(n) in extra]
+        return picked
+    out = []
+
+    def walk(n):
+        if n.level <= depth and (n.has_recs or create_empty):
+            out.append(n)
+        for c in n.children:
+            walk(c)
+
+    for r in roots:
+        walk(r)
+    return out
+
+
+def run(books, names, cfg, chosen, want_map=None, dry=False, force=False):
+    st = sync_css(cfg)
+    if st in ("created", "updated"):
+        print(f"[i] CSS 片段已同步（{st}）：{css_path(cfg)}")
+
+    out_dir = (cfg.get("out_dir") or "").strip() or "Learning/A.Books Contect&Notes"
+    parts = [p for p in out_dir.replace("\\", "/").split("/") if p.strip()]
+    root = os.path.join(cfg["vault"], *parts)
+    stats = defaultdict(int)
+    today = time.strftime(cfg.get("date_fmt") or "%Y-%m-%d")
+    overrides = cfg.get("book_overrides") or {}
+    ups = set()
+    used_global = set()
+
+    for bk, _ in chosen:
+        book_name = names[bk]
+        roots, flat, mode = prepare_book(books, names, bk, cfg)
+        bfolder = (cfg.get("book_folder") or "").strip()
+        target = root
+        if bfolder:
+            target = os.path.join(root, safe_name(fill(bfolder, {"book": book_name})))
+        print(f"\n《{book_name}》  {len(roots)} 个顶层 / {len(flat)} 节  "
+              f"[{mode_label(mode)}]")
+
+        preset = (overrides.get(book_name) or {}).get("tag_preset") or cfg.get("tag_preset")
+        cfg_local = dict(cfg)
+        cfg_local["_preset"] = preset
+
+        used = set() if bfolder else used_global
+        want = (want_map or {}).get(bk)
+        picked = plan_nodes(roots, want, int(cfg.get("depth") or 1), bool(cfg.get("create_empty")))
+        if want and not picked:
+            print("  ! 勾选的行号在这本书里没有，改用默认拆分")
+        if want and picked:
+            picked_set = {n.idx for n in picked}
+            extra = sorted(picked_set - set(want))
+            print(f"  拆分方式：按勾选 {len(want)} 个" +
+                  (f"（另补父章 {len(extra)} 个）" if extra else ""))
+        else:
+            print(f"  拆分方式：默认拆到第 {int(cfg.get('depth') or 1)} 级")
+
+        # 先给每个要成文件的节点定文件名（up 链接要用到）
+        for n in picked:
+            raw = fill(cfg["filename"], {
+                "num": n.num if n.num is not None else "",
+                "chapter": safe_name(n.rest),
+                "title": safe_name(n.title),
+                "book": safe_name(book_name),
+                "level": n.level,
+            }).strip()
+            raw = safe_name(raw)
+            if not raw.lower().endswith(".md"):
+                raw += ".md"
+            raw = fit_name(target, raw)
+            base, k = raw[:-3], 2
+            while raw.lower() in used:
+                raw = f"{base} ({k}).md"
+                k += 1
+            used.add(raw.lower())
+            n.file = raw
+
+        booklink = resolve_book_link(cfg, bk)
+
+        for n in picked:
+            blocks, count, tags = subtree_blocks(n, cfg_local, n.level)
+            if n.parent and n.parent.file:
+                parent = (n.parent.file[:-3] if n.parent.file.lower().endswith(".md")
+                          else n.parent.file)
+            else:
+                # 顶层章：up 指到 <up_dir>/<书名>；没设 up_dir 就只写书名
+                updir = (cfg.get("up_dir") or "").strip().strip("/\\")
+                parent = f"{updir}/{book_name}" if updir else book_name
+            ups.add(parent)
+            ctx = {
+                "count": count,
+                "book": book_name.replace('"', "'"),
+                "bookKey": bk,
+                "booklink": booklink.replace('"', "'"),
+                "noteKey": first_note_key(n),
+                "jumplink": fill(cfg.get("jump_link") or "", {"noteKey": first_note_key(n)}),
+                "parent": (parent or book_name).replace('"', "'"),
+                "chapter": (n.rest or "").replace('"', "'"),
+                "title": (n.title or "").replace('"', "'"),
+                "num": n.num if n.num is not None else "",
+                "level": n.level,
+                "index": n.idx,
+                "date": (chapter_date(n) or today),
+                "today": today,
+                "tags": ", ".join(tags),
+                "file": n.file[:-3],
+            }
+            fm = render_frontmatter(cfg, ctx)
+            content = (fm.rstrip("\n") + "\n") if fm else ""
+            if blocks:
+                content += "\n\n".join(blocks) + "\n"
+            status = write_file(os.path.join(target, n.file), content,
+                                dry=dry, force=force, locked_key=cfg["locked_key"])
+            stats[status] += 1
+            flag = "" if count else "  (空)"
+            print(f"  {status:>12}  {n.file}   ({count} 条){flag}")
+        print(f"  → {target}")
+
+    print("\n[i] 合计：" + "，".join(f"{k} {v}" for k, v in sorted(stats.items())))
+    check_snippet(cfg, dry, ups)
+
+
+def check_snippet(cfg, dry, ups=()):
+    snip = css_path(cfg)
+    if not dry and not os.path.exists(snip):
+        print(f"[!] CSS 片段没写成：{snip}\n"
+              "    可以单独跑 python koodo2ob.py --sync-css 重试")
+    if not dry:
+        check_up_links(cfg, ups)
+
+
+# ---------------------------------------------------------------- CSS 片段同步
+# 配置只写一份：tag_presets。改完 json 跑一次脚本，CSS 里的标签染色段落
+# 自动重写，不用再手动改 / 对三处。
+
+AUTO_BEGIN = "/* ===== AUTO-TAGS:BEGIN  由 koodo2ob.py 按 koodo2ob.json 生成，别手改 ===== */"
+AUTO_END = "/* ===== AUTO-TAGS:END ===== */"
+
+# 已知高亮色：(整行文字, 胶囊底, 胶囊字, 深色主题整行)
+CSS_SWATCH = {
+    "#FEF3CD": ("#8C7421", "#F3E2AC", "#6B5714", "#D8BE63"),
+    "#CDE9FA": ("#21648C", "#C4DFF2", "#164A6B", "#77AEDA"),
+    "#CEFACD": ("#396A26", "#C9E8B8", "#2A4F1A", "#7FB86A"),
+    "#F3C9C9": ("#8C2121", "#EFC0C0", "#6B1414", "#D98A8A"),
+}
+
+
+def _rgb(h):
+    h = (h or "").strip().lstrip("#")
+    if len(h) == 3:
+        h = "".join(c * 2 for c in h)
+    if len(h) != 6:
+        return (128, 128, 128)
+    try:
+        return tuple(int(h[i:i + 2], 16) for i in (0, 2, 4))
+    except ValueError:
+        return (128, 128, 128)
+
+
+def _mix(a, b, t):
+    ra, rb = _rgb(a), _rgb(b)
+    return "#%02X%02X%02X" % tuple(
+        max(0, min(255, round(x + (y - x) * t))) for x, y in zip(ra, rb))
+
+
+def _swatch(hexv):
+    """没登记过的色号也能出 CSS：按亮度自动加深/提亮"""
+    v = (hexv or "").strip().upper()
+    if v in CSS_SWATCH:
+        return CSS_SWATCH[v]
+    return (_mix(v, "#000000", 0.55), v,
+            _mix(v, "#000000", 0.62), _mix(v, "#FFFFFF", 0.35))
+
+
+def _tag_class_variants(tag):
+    """#c/yellow 在 Obsidian 里的类名，各版本不一致，全列一遍：
+    cm-tag-cyellow / cm-tag-c-yellow / cm-tag-c\\/yellow"""
+    v = []
+
+    def add(x):
+        if x and x not in v:
+            v.append(x)
+
+    # 注意：类选择器里不能出现未转义的 /（.cm-tag-c/blue 是非法选择器，
+    # 一条非法会让整条规则被丢弃），所以含斜杠时只写转义/变形版本。
+    if "/" not in tag:
+        add(tag)
+        if tag.lower() != tag:
+            add(tag.lower())
+    else:
+        for base in (tag, tag.lower()):
+            add(base.replace("/", ""))
+            add(base.replace("/", "-"))
+            add(base.replace("/", "\\/"))
+    return v
+
+
+def _tag_hash_variants(tag):
+    v = []
+
+    def add(x):
+        if x and x not in v:
+            v.append(x)
+
+    add(tag)
+    if tag.lower() != tag:
+        add(tag.lower())
+    if "/" in tag:
+        add(tag.replace("/", "-"))
+    return v
+
+
+def _editor_sels(tag):
+    out = [f".cm-line:has(.cm-tag-{c})" for c in _tag_class_variants(tag)]
+    if "/" in tag:
+        out.append(f'.cm-line:has([class*="cm-tag-{tag}"])')
+    out += [f'.markdown-rendered p:has(a.tag[href="#{h}"])'
+            for h in _tag_hash_variants(tag)]
+    return out
+
+
+def _chip_sels(tag):
+    out = [f".cm-tag-{c}" for c in _tag_class_variants(tag)]
+    if "/" in tag:
+        out.append(f'[class*="cm-tag-{tag}"]')
+    out += [f'a.tag[href="#{h}"]' for h in _tag_hash_variants(tag)]
+    return out
+
+
+def build_tag_css(cfg):
+    """按 tag_presets 生成整段标签染色规则（浅色 + 深色 + 胶囊）"""
+    by_hex = {}
+    for pname, mapping in (cfg.get("tag_presets") or {}).items():
+        for hexv, tag in (mapping or {}).items():
+            tag = (tag or "").strip()
+            if not tag:
+                continue
+            by_hex.setdefault(hexn(hexv), []).append((tag, pname))
+
+    lines = [AUTO_BEGIN,
+             "/* 想换颜色/标签名：改 koodo2ob.json 的 tag_presets，再跑一次脚本 */",
+             ""]
+    for hexv in sorted(by_hex):
+        line, chip_bg, chip_fg, dark = _swatch(hexv)
+        items = by_hex[hexv]
+        label = "、".join(f"{t}（{p}）" for t, p in items)
+        lines.append(f"/* {hexv} → {label} */")
+        ed, ch = [], []
+        for tag, _ in items:
+            ed += [x for x in _editor_sels(tag) if x not in ed]
+            ch += [x for x in _chip_sels(tag) if x not in ch]
+        lines.append(",\n".join(ed) + f" {{ color: {line}; }}")
+        lines.append(",\n".join(ch) + f" {{ background: {chip_bg}; color: {chip_fg}; }}")
+        lines.append(",\n".join(".theme-dark " + x for x in ed) + f" {{ color: {dark}; }}")
+        lines.append(",\n".join(".theme-dark " + x for x in ch) + " { opacity: .85; }")
+        lines.append("")
+    lines.append(AUTO_END)
+    return "\n".join(lines)
+
+
+CSS_HEAD = """/* ============================================================
+   Koodo 标注 → Obsidian  ·  标签染色片段
+   ------------------------------------------------------------
+   本文件由 koodo2ob.py 自动维护。
+   改颜色 / 改标签名：改 koodo2ob.json 的 tag_presets，再跑一次脚本，
+   下面 AUTO-TAGS 段落会整段重写，不用手改这个文件。
+
+   安装：放进 <库>/.obsidian/snippets/
+         设置 → 外观 → CSS 片段 → 刷新 → 打开「koodo-高亮」
+   ------------------------------------------------------------
+   三条铁律：
+   1. 只染「整行文字色」和「胶囊色」，靠行末标签驱动。
+      原理：Live Preview 里标签会挂 cm-tag-<名字> 这个 class。
+   2. 标签名必须是 ASCII。#观点 这种中文会被抹成 cm-tag-，匹配不上。
+   3. 绝不碰 mark / .cm-highlight 的背景色（高亮交给 Style Obmd）。
+   ============================================================ */"""
+
+
+def css_path(cfg):
+    return os.path.join(cfg.get("vault") or "", ".obsidian",
+                        "snippets", "koodo-高亮.css")
+
+
+def sync_css(cfg):
+    """把 tag_presets 同步进 CSS 片段，返回 created/updated/unchanged/skip"""
+    if not cfg.get("vault") or not os.path.isdir(cfg["vault"]):
+        return "skip"
+    path = css_path(cfg)
+    block = build_tag_css(cfg)
+    old = ""
+    if os.path.exists(path):
+        try:
+            with open(path, encoding="utf-8") as f:
+                old = f.read()
+        except UnicodeDecodeError:
+            old = ""
+    m1 = old.find("/* ---------- ①")
+    m2 = old.find("   ④ 高亮")
+    if m1 >= 0 and m2 > m1:
+        # 老的手写版（①②③）：整段换成自动段，④⑤ 的排查说明留着。
+        # 这条优先于 AUTO 判断，这样上一版写坏的文件也能自动纠正。
+        cut = old.rfind("/* ====", 0, m2)
+        if cut <= m1:
+            cut = m2
+        new = old[:m1].rstrip() + "\n\n" + block + "\n\n" + old[cut:]
+    elif AUTO_BEGIN in old and AUTO_END in old:
+        i = old.index(AUTO_BEGIN)
+        j = old.index(AUTO_END) + len(AUTO_END)
+        new = old[:i] + block + old[j:]
+    elif old:
+        new = old.rstrip() + "\n\n" + block + "\n"
+    else:
+        new = CSS_HEAD + "\n\n" + block + "\n"
+    if new == old:
+        return "unchanged"
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8", newline="\n") as f:
+        f.write(new)
+    return "created" if not old else "updated"
+
+
+def resolve_book_link(cfg, bk):
+    """{booklink} 的值：默认是 koodo-reader://open-book?bookKey=xxx"""
+    tpl = cfg.get("book_link")
+    if not tpl:
+        tpl = "koodo-reader://open-book?bookKey={bookKey}"
+    return fill(tpl, {"bookKey": bk, "book": bk})
+
+
+def vault_note_names(vault):
+    """{小写文件名: [相对路径, …]}"""
+    names = defaultdict(list)
+    if not vault or not os.path.isdir(vault):
+        return names
+    for root, dirs, files in os.walk(vault):
+        dirs[:] = [d for d in dirs if d not in (".obsidian", ".trash", ".git")]
+        rel = os.path.relpath(root, vault)
+        for f in files:
+            if f.lower().endswith(".md"):
+                names[f[:-3].lower()].append(
+                    f[:-3] if rel == "." else os.path.join(rel, f[:-3]))
+    return names
+
+
+def _norm(p):
+    return p.replace("\\", "/").strip("/").lower()
+
+
+def check_up_links(cfg, targets):
+    """up 目标在库里找不到 / 有重名时提醒一句"""
+    if not targets:
+        return
+    have = vault_note_names(cfg.get("vault"))
+    if not have:
+        return
+    allp = {_norm(p) for ps in have.values() for p in ps}
+    miss, dup = [], []
+    for t in targets:
+        tl = _norm(t)
+        if "/" in tl:
+            # 带路径的（Learning/B.Books Details/书名）按完整路径比
+            if not (tl in allp or any(p.endswith("/" + tl) for p in allp)):
+                miss.append(t)
+        elif tl not in have:
+            miss.append(t)
+        elif len(have[tl]) > 1:
+            dup.append((t, have[tl]))
+    if miss:
+        print("\n[!] 这些 up 目标在库里没有同名笔记，链过去会是空页：")
+        for t in miss:
+            print(f"    [[{t}]]")
+        print("    （MOC 改名了、或还没建；可以先把 up_dir 改成实际文件夹）")
+    if dup:
+        print("\n[!] 这些 up 目标在库里有重名笔记，[[书名]] 不一定指到你想要的那页：")
+        for t, paths in dup:
+            print(f"    [[{t}]]")
+            for p in paths[:4]:
+                print(f"        {p}")
+        print("    （在面包屑里点进去看一眼；要精确就把某一页改名，例如加「·详情」）")
+
+
+def main():
+    try:
+        sys.stdout.reconfigure(encoding="utf-8")
+    except Exception:
+        pass
+
+    script_dir = os.path.dirname(os.path.abspath(__file__))
+    cfg, cfg_path = load_config(script_dir)
+
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--src")
+    ap.add_argument("--vault")
+    ap.add_argument("--out")
+    ap.add_argument("--book")
+    ap.add_argument("--book-dir")
+    ap.add_argument("--chapters")
+    ap.add_argument("--depth", type=int)
+    ap.add_argument("--list", action="store_true")
+    ap.add_argument("--tree", action="store_true")
+    ap.add_argument("--dry", action="store_true")
+    ap.add_argument("--force", action="store_true")
+    ap.add_argument("--sync-css", action="store_true",
+                    help="只按当前配置重写 CSS 片段，不生成笔记")
+    args = ap.parse_args()
+
+    if args.sync_css:
+        st = sync_css(cfg)
+        print(f"[i] CSS 片段：{st} → {css_path(cfg)}")
+        return
+
+    if not any([args.src, args.vault, args.book, args.chapters, args.list,
+                args.tree, args.dry, args.force, args.depth, args.book_dir]):
+        menu(cfg, cfg_path, args)
+        return
+
+    src = args.src or cfg.get("src")
+    if not src or not os.path.isdir(src):
+        sys.exit("[x] 需要 --src 指定 JSON 文件夹")
+    if args.book_dir:
+        cfg["book_dir"] = args.book_dir
+    if cfg.get("use_toc", True) and not (cfg.get("book_dir") and os.path.isdir(cfg["book_dir"])):
+        print("[i] 没设 Koodo 书库目录（book_dir），按 Koodo 章节分组，没有层级")
+    recs = load_records(src)
+    books, names = group_by_book(recs)
+    items = sorted(books.items(), key=lambda kv: names[kv[0]])
+    saved_depth = cfg.get("depth")
+    if args.depth:
+        cfg["depth"] = args.depth
+
+    if args.list or args.tree:
+        if args.book:
+            items = [(bk, ch) for bk, ch in items
+                     if args.book in names[bk] or args.book == bk]
+        print(f"[i] {len(recs)} 条标注，{len(items)} 本书")
+        for bk, _ in items:
+            roots, flat, mode = prepare_book(books, names, bk, cfg)
+            print(f"\n《{names[bk]}》  {len(roots)} 顶层 / {len(flat)} 节  "
+                  f"[{mode_label(mode)}]")
+            show_tree(roots)
+        return
+
+    vault = args.vault or cfg.get("vault")
+    if not vault or not os.path.isdir(vault):
+        sys.exit(f"[x] 库目录不对：{vault}")
+    cfg["vault"] = vault
+    if args.out:
+        cfg["out_dir"] = args.out
+    cfg["src"] = src
+    # --depth 只对这次生效，别写回配置文件（否则下次"默认"偷偷变了）
+    keep = dict(cfg)
+    keep["depth"] = saved_depth
+    save_config(keep, cfg_path)
+
+    if args.book:
+        chosen = [(bk, ch) for bk, ch in items
+                  if args.book in names[bk] or args.book == bk]
+    else:
+        chosen = items
+    want_map = {}
+    if args.chapters:
+        if len(chosen) != 1:
+            sys.exit("[x] --chapters 只能配合 --book 用在单本书上（行号是每本书各自的）")
+        sel = {int(x) for x in re.split(r"[,，\s]+", args.chapters) if x.isdigit()}
+        for bk, _ in chosen:
+            want_map[bk] = sel
+
+    run(books, names, cfg, chosen, want_map, dry=args.dry, force=args.force)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,942 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""koodo_bridge.py —— Obsidian 插件用的 JSON 接口层（只依赖标准库 + Calibre）
+
+由 calibre-debug 运行：
+    calibre-debug -e koodo_bridge.py -- --catalog --koodo-dir <dir> --out result.json
+
+命令：
+  --catalog            书架数据（有标注的书 + 统计 + 导入状态）
+  --toc --key <bk>     一本书的目录树（含每节标注数）
+  --notes [--book bk]  全部 / 某本书的高亮与批注
+  --job <job.json>     执行导入（可 dry-run）；job 里带 bookKey、目标文件夹、颗粒度计划
+  --locate --key <noteKey>  查一条标注在已生成文件里的位置（按 state）
+
+只读 Koodo 数据；写只写到 Obsidian 库里的目标文件夹和 state 文件。
+"""
+import argparse
+import hashlib
+import json
+import os
+import re
+import sqlite3
+import sys
+import time
+import traceback
+from collections import defaultdict
+from urllib.parse import quote
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+if HERE not in sys.path:
+    sys.path.insert(0, HERE)
+import koodo2ob as K
+
+
+# ---------------------------------------------------------------- 基础
+
+OLD_COLORS = {
+    0: ("background", "#FEF3CD"),
+    1: ("background", "#FBFACC"),
+    2: ("background", "#CEFACD"),
+    3: ("background", "#CDE9FA"),
+    4: ("underline", "#FF0000"),
+    5: ("underline", "#000080"),
+    6: ("underline", "#0000FF"),
+    7: ("underline", "#2EFF2E"),
+}
+
+
+def connect_ro(path):
+    if not os.path.exists(path):
+        raise FileNotFoundError(path)
+    uri = "file:" + quote(path.replace("\\", "/"), safe="/:") + "?mode=ro"
+    con = sqlite3.connect(uri, uri=True, timeout=10)
+    con.row_factory = sqlite3.Row
+    con.execute("PRAGMA query_only=1")
+    return con
+
+
+def default_config():
+    return json.loads(json.dumps(K.DEFAULT_CONFIG, ensure_ascii=False))
+
+
+def merge_config(base_path=None, overrides=None):
+    cfg = default_config()
+    if base_path and os.path.exists(base_path):
+        try:
+            with open(base_path, encoding="utf-8") as f:
+                user = json.load(f)
+            for k, v in user.items():
+                if k not in cfg:
+                    continue
+                if isinstance(cfg[k], dict) and isinstance(v, dict):
+                    if k in ("book_overrides",):
+                        cfg[k] = v
+                    elif k == "tag_presets":
+                        for pname, pm in v.items():
+                            if not isinstance(pm, dict):
+                                continue
+                            base = dict(cfg[k].get(pname) or {})
+                            base.update(pm)
+                            cfg[k][pname] = base
+                    else:
+                        cfg[k].update(v)
+                else:
+                    cfg[k] = v
+        except Exception as e:
+            sys.stderr.write(f"[bridge] config 读不动，用默认值: {e}\n")
+    if overrides:
+        for k, v in overrides.items():
+            if v is None:
+                continue
+            if isinstance(v, dict) and isinstance(cfg.get(k), dict) and k != "book_overrides":
+                cfg[k].update(v)
+            else:
+                cfg[k] = v
+    return cfg
+
+
+def locate_paths(args, cfg):
+    koodo_dir = args.koodo_dir or ""
+    if not koodo_dir:
+        bd = cfg.get("book_dir") or ""
+        if bd:
+            koodo_dir = os.path.dirname(os.path.normpath(bd))
+    if not koodo_dir:
+        raise ValueError("需要 --koodo-dir（Koodo Reader 的数据目录，里面有 config/ 和 book/）")
+    notes_db = args.notes_db or os.path.join(koodo_dir, "config", "notes.db")
+    books_db = args.books_db or os.path.join(koodo_dir, "config", "books.db")
+    return {
+        "koodo_dir": koodo_dir,
+        "notes_db": notes_db,
+        "books_db": books_db,
+        "book_dir": os.path.join(koodo_dir, "book"),
+        "cover_dir": os.path.join(koodo_dir, "cover"),
+        "config_json": os.path.join(koodo_dir, "config", "config.json"),
+    }
+
+
+def fmt_date(raw):
+    if isinstance(raw, dict):
+        d = raw
+    else:
+        s = str(raw or "").strip()
+        if not s:
+            return ""
+        if s.startswith("{"):
+            try:
+                d = json.loads(s)
+            except Exception:
+                return s[:10]
+        else:
+            return s[:10]
+    try:
+        return "%04d-%02d-%02d" % (int(d.get("year") or 0), int(d.get("month") or 1), int(d.get("day") or 1))
+    except Exception:
+        return ""
+
+
+def norm_color(raw):
+    style, color = "background", "#FEF3CD"
+    if isinstance(raw, int) or (isinstance(raw, str) and raw.strip().isdigit()):
+        v = int(raw)
+        style, color = OLD_COLORS.get(v, ("background", "#FEF3CD"))
+    elif isinstance(raw, str) and "-" in raw:
+        style, color = raw.split("-", 1)
+        style = (style or "background").strip().lower()
+        color = (color or "#FEF3CD").strip().upper()
+    if not color.startswith("#") or len(color) != 7:
+        color = "#FEF3CD"
+    if color == "#FBFACC":            # 旧版浅黄 → 与黄同义，才能映射到同一标签
+        color = "#FEF3CD"
+    return style, color
+
+
+def parse_tags(raw):
+    if raw is None:
+        return []
+    if isinstance(raw, list):
+        return [str(x) for x in raw if str(x).strip()]
+    s = str(raw).strip()
+    if not s:
+        return []
+    if s.startswith("["):
+        try:
+            arr = json.loads(s)
+            if isinstance(arr, list):
+                return [str(x) for x in arr if str(x).strip()]
+        except Exception:
+            pass
+    return [x.strip() for x in re.split(r"[,，;；]", s) if x.strip()]
+
+
+def parse_range_db(raw):
+    try:
+        d = json.loads(raw) if isinstance(raw, str) else (raw or {})
+    except Exception:
+        d = {}
+    if not isinstance(d, dict):
+        d = {}
+    r = d.get("characterRange") or {}
+    page = d.get("page")
+    try:
+        page = int(page) if page is not None and str(page).strip() != "" else None
+    except (TypeError, ValueError):
+        page = None
+    try:
+        return int(r.get("start") or 0), int(r.get("end") or 0), page
+    except (TypeError, ValueError):
+        return 0, 0, page
+
+
+def parse_cfi_doc(raw):
+    try:
+        d = json.loads(raw) if isinstance(raw, str) else (raw or {})
+        return int(d.get("chapterDocIndex") or 0)
+    except Exception:
+        return 0
+
+
+def sha1_text(s):
+    return hashlib.sha1(s.encode("utf-8")).hexdigest()
+
+
+def load_books_meta(books_db):
+    meta = {}
+    if not os.path.exists(books_db):
+        return meta
+    con = connect_ro(books_db)
+    try:
+        cols = [r[1] for r in con.execute("PRAGMA table_info(books)")]
+        want = [c for c in ("key", "name", "author", "description", "md5", "cover",
+                            "format", "publisher", "isbn", "size", "path", "language")
+                if c in cols]
+        if "key" in want:
+            for row in con.execute("SELECT " + ",".join(want) + " FROM books"):
+                d = {c: row[c] for c in want}
+                meta[d.get("key") or ""] = d
+    finally:
+        con.close()
+    return meta
+
+
+def load_records_db(paths, book_key=None):
+    """直接读 notes.db，产出和 K.load_records(JSON) 同构的列表"""
+    con = connect_ro(paths["notes_db"])
+    try:
+        cols = [r[1] for r in con.execute("PRAGMA table_info(notes)")]
+        if book_key:
+            rows = con.execute("SELECT * FROM notes WHERE bookKey=?", (book_key,)).fetchall()
+        else:
+            rows = con.execute("SELECT * FROM notes").fetchall()
+    finally:
+        con.close()
+    meta = load_books_meta(paths["books_db"])
+    recs = []
+    seen = set()
+    for raw in rows:
+        d = {c: raw[c] for c in cols}
+        key = str(d.get("key") or "")
+        if not key or key in seen:
+            continue
+        typ = str(d.get("type") or "text").lower()
+        if typ not in ("text", "markdown"):
+            continue
+        text = K.soft(str(d.get("text") or ""))
+        notes = K.soft(str(d.get("notes") or ""))
+        if notes in ("annotation",):
+            notes = ""
+        if not text.strip() and not notes.strip():
+            continue
+        seen.add(key)
+        bk = str(d.get("bookKey") or "")
+        bm = meta.get(bk) or {}
+        style, color = norm_color(d.get("color"))
+        s, e, page = parse_range_db(d.get("range"))
+        tags = parse_tags(d.get("tag"))
+        recs.append({
+            "key": key,
+            "bookKey": bk,
+            "bookName": bm.get("name") or "未命名",
+            "chapter": str(d.get("chapter") or ""),
+            "chapterIndex": int(d.get("chapterIndex") or 0),
+            "date": fmt_date(d.get("date")),
+            "docCfi": parse_cfi_doc(d.get("cfi")),
+            "text": text,
+            "notes": notes,
+            "tag": ",".join(tags),
+            "tags": tags,
+            "color": color,
+            "style": style,
+            "start": s,
+            "end": e,
+            "page": page,
+        })
+    return recs
+
+
+def _hash_fields(r):
+    return [r["key"], r["text"], r["notes"], r["color"], r["style"], r["tag"],
+            r["date"], r["chapter"], r["chapterIndex"], r["page"], r["start"], r["end"]]
+
+
+def book_hash(recs):
+    rows = sorted((_hash_fields(r) for r in recs), key=lambda x: x[0])
+    return hashlib.sha1(json.dumps(rows, ensure_ascii=False).encode("utf-8")).hexdigest()
+
+
+def read_state(path):
+    if not path or not os.path.exists(path):
+        return {"version": 1, "books": {}}
+    try:
+        with open(path, encoding="utf-8") as f:
+            st = json.load(f)
+        if not isinstance(st, dict) or "books" not in st:
+            return {"version": 1, "books": {}}
+        return st
+    except Exception:
+        return {"version": 1, "books": {}}
+
+
+def write_state(path, state):
+    if not path:
+        return
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8", newline="\n") as f:
+        json.dump(state, f, ensure_ascii=False, indent=1)
+    os.replace(tmp, path)
+
+
+def read_koodo_config(koodo_dir):
+    p = os.path.join(koodo_dir, "config", "config.json")
+    try:
+        with open(p, encoding="utf-8") as f:
+            d = json.load(f)
+        for k in ("recordLocation", "favoriteBooks", "shelfList", "deletedBooks"):
+            if isinstance(d.get(k), str):
+                try:
+                    d[k] = json.loads(d[k])
+                except Exception:
+                    d[k] = {}
+        return d if isinstance(d, dict) else {}
+    except Exception:
+        return {}
+
+
+def progress_map(koodo_cfg):
+    out = {}
+    rl = koodo_cfg.get("recordLocation")
+    if isinstance(rl, dict):
+        for bk, v in rl.items():
+            try:
+                if isinstance(v, str):
+                    v = json.loads(v)
+                if isinstance(v, dict):
+                    pct = v.get("percentage")
+                    if pct is not None and str(pct).strip() != "":
+                        out[bk] = max(0, min(100, int(round(float(pct) * 100))))
+            except Exception:
+                pass
+    return out
+
+
+def find_cover(cover_dir, key):
+    for ext in (".jpeg", ".jpg", ".png", ".webp", ".gif"):
+        p = os.path.join(cover_dir, key + ext)
+        if os.path.exists(p):
+            return p
+    return None
+
+
+def book_file(book_dir, key, fmt):
+    ext = "." + (fmt or "").lower()
+    for e in [ext] if ext != "." else []:
+        p = os.path.join(book_dir, key + e)
+        if os.path.exists(p):
+            return p
+    return None
+
+
+# ---------------------------------------------------------------- catalog
+
+def cmd_catalog(args, cfg):
+    paths = locate_paths(args, cfg)
+    recs = load_records_db(paths)
+    meta = load_books_meta(paths["books_db"])
+    kcfg = read_koodo_config(paths["koodo_dir"])
+    prog = progress_map(kcfg)
+    fav = kcfg.get("favoriteBooks") if isinstance(kcfg.get("favoriteBooks"), dict) else []
+    fav_set = set(fav if isinstance(fav, list) else [])
+    shelves = kcfg.get("shelfList") if isinstance(kcfg.get("shelfList"), dict) else {}
+    book_shelves = defaultdict(list)
+    for sname, keys in shelves.items():
+        if isinstance(keys, list):
+            for bk in keys:
+                book_shelves[bk].append(sname)
+
+    by_book = defaultdict(list)
+    for r in recs:
+        by_book[r["bookKey"]].append(r)
+
+    state_path = args.state or ""
+    state = read_state(state_path)
+    st_books = state.get("books") or {}
+
+    keys = list(by_book.keys())
+    if args.all:
+        keys = list(meta.keys())
+        for bk in by_book:
+            if bk not in meta:
+                keys.append(bk)
+
+    books = []
+    for bk in keys:
+        rs = by_book.get(bk, [])
+        bm = meta.get(bk) or {}
+        nb = sum(1 for r in rs if r["notes"].strip())
+        hs = book_hash(rs) if rs else ""
+        st = st_books.get(bk) or {}
+        imported_hash = st.get("hash") or ""
+        imported = bool(imported_hash) or bool(st.get("files"))
+        files = st.get("files") or {}
+        fmt = (bm.get("format") or "").lower()
+        bp = book_file(paths["book_dir"], bk, fmt)
+        last_key = max((r["key"] for r in rs), default="")
+        books.append({
+            "key": bk,
+            "name": bm.get("name") or (rs[0]["bookName"] if rs else "未命名"),
+            "author": bm.get("author") or "",
+            "format": fmt,
+            "publisher": bm.get("publisher") or "",
+            "description": bm.get("description") or "",
+            "isbn": bm.get("isbn") or "",
+            "md5": bm.get("md5") or "",
+            "cover": find_cover(paths["cover_dir"], bk) or "",
+            "hasFile": bool(bp),
+            "bookPath": bp or "",
+            "progress": prog.get(bk, 0),
+            "favorite": bk in fav_set,
+            "shelves": book_shelves.get(bk) or [],
+            "notes": len(rs),
+            "annotations": nb,
+            "chapters": len({r["chapter"] for r in rs}),
+            "lastKey": last_key,
+            "hash": hs,
+            "imported": imported,
+            "importedHash": imported_hash,
+            "dirty": bool(imported) and imported_hash != hs,
+            "fileCount": len(files),
+            "importedAt": st.get("importedAt") or "",
+            "target": st.get("target") or "",
+        })
+    books.sort(key=lambda b: (-(int(b["lastKey"]) if str(b["lastKey"]).isdigit() else 0), b["name"]))
+    return {
+        "ok": True,
+        "koodoDir": paths["koodo_dir"],
+        "notesDb": paths["notes_db"],
+        "count": len(books),
+        "notesTotal": len(recs),
+        "presets": list((cfg.get("tag_presets") or {}).keys()),
+        "tagPreset": cfg.get("tag_preset"),
+        "defaultDepth": int(cfg.get("depth") or 1),
+        "books": books,
+    }
+
+
+# ---------------------------------------------------------------- notes
+
+def cmd_notes(args, cfg):
+    paths = locate_paths(args, cfg)
+    recs = load_records_db(paths, args.book or None)
+    meta = load_books_meta(paths["books_db"])
+    out = []
+    for r in recs:
+        bm = meta.get(r["bookKey"]) or {}
+        out.append({
+            "key": r["key"],
+            "bookKey": r["bookKey"],
+            "bookName": bm.get("name") or r["bookName"],
+            "chapter": r["chapter"],
+            "chapterIndex": r["chapterIndex"],
+            "date": r["date"],
+            "text": r["text"],
+            "notes": r["notes"],
+            "color": r["color"],
+            "style": r["style"],
+            "tags": r["tags"],
+            "page": r["page"],
+            "hasNote": bool(r["notes"].strip()),
+        })
+    out.sort(key=lambda x: int(x["key"]) if str(x["key"]).isdigit() else 0, reverse=True)
+    return {"ok": True, "count": len(out), "notes": out}
+
+
+# ---------------------------------------------------------------- toc
+
+def node_paths(roots):
+    """返回 [(node, path)]，path 用 '0'、'0.2' 这样的稳定路径（相对整棵树）"""
+    out = []
+
+    def walk(n, path):
+        out.append((n, path))
+        for i, c in enumerate(n.children, 1):
+            walk(c, path + "." + str(i))
+
+    for i, r in enumerate(roots, 1):
+        walk(r, str(i))
+    return out
+
+
+def cmd_toc(args, cfg):
+    if not args.key:
+        raise ValueError("--toc 需要 --key <bookKey>")
+    paths = locate_paths(args, cfg)
+    recs = load_records_db(paths, args.key)
+    meta = load_books_meta(paths["books_db"])
+    bm = meta.get(args.key) or {}
+    cfg2 = dict(cfg)
+    cfg2["book_dir"] = paths["book_dir"]
+    books, names = K.group_by_book(recs)
+    names[args.key] = bm.get("name") or (recs[0]["bookName"] if recs else "未命名")
+    if args.key not in books:
+        books[args.key] = {}
+    roots, flat, mode = K.prepare_book(books, names, args.key, cfg2)
+    pairs = node_paths(roots)
+    path_of = {id(n): p for n, p in pairs}
+
+    def serialize(n):
+        total = sum(1 for _ in K.iter_subtree(n))
+        return {
+            "path": path_of[id(n)],
+            "idx": n.idx,
+            "level": n.level,
+            "title": n.title,
+            "num": str(n.num) if n.num is not None else "",
+            "rest": n.rest or "",
+            "direct": len(n.recs),
+            "total": total,
+            "hasRecs": bool(total),
+            "children": [serialize(c) for c in n.children],
+        }
+
+    return {
+        "ok": True,
+        "bookKey": args.key,
+        "name": names[args.key],
+        "mode": {"toc": "目录", "ncx": "目录·NCX", "pdf": "PDF 目录", "fallback": "按章节"}.get(mode, mode),
+        "count": len(flat),
+        "defaultDepth": int(cfg.get("depth") or 1),
+        "tree": [serialize(r) for r in roots],
+    }
+
+
+# ---------------------------------------------------------------- job / import
+
+def _atomic_write(path, content):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".koodo-tmp"
+    with open(tmp, "w", encoding="utf-8", newline="\n") as f:
+        f.write(content)
+    os.replace(tmp, path)
+
+
+def _read_text(path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            return f.read().replace("\r\n", "\n")
+    except FileNotFoundError:
+        return None
+    except UnicodeDecodeError:
+        return ""          # 非 UTF-8：当作可覆盖的未知内容
+
+
+def _keys_under(node):
+    keys = []
+
+    def walk(n):
+        for r in n.recs:
+            keys.append(r["key"])
+        for c in n.children:
+            if c.file or not c.has_recs:
+                continue
+            walk(c)
+
+    walk(node)
+    return keys
+
+
+def _resolve_target(vault, target):
+    t = (target or "").strip().replace("\\", "/")
+    if not t:
+        raise ValueError("这本书没有输出目录")
+    if os.path.isabs(t) or re.match(r"^[A-Za-z]:", t):
+        return os.path.normpath(t)
+    return os.path.normpath(os.path.join(vault, *[p for p in t.split("/") if p]))
+
+
+def _select_picked(roots, plan, cfg):
+    """按计划返回 (picked, mode_desc)"""
+    flat = K.index_nodes(roots)
+    depth_default = int(cfg.get("depth") or 1)
+    plan = plan or {}
+    mode = (plan.get("mode") or "default").lower()
+    create_empty = bool(cfg.get("create_empty"))
+    if mode == "selected":
+        wanted_paths = set(plan.get("selected") or [])
+        pairs = node_paths(roots)
+        want = {n.idx for n, p in pairs if p in wanted_paths}
+        if want:
+            picked = K.plan_nodes(roots, want, depth_default, create_empty)
+            return picked, "selected:%d" % len(want)
+        mode = "default"
+    depth = int(plan.get("depth") or depth_default)
+    picked = K.plan_nodes(roots, None, depth, create_empty)
+    return picked, "depth:%d" % depth
+
+
+def cmd_job(args, cfg):
+    job_path = args.job
+    if not job_path:
+        raise ValueError("--job 需要 job.json")
+    with open(job_path, encoding="utf-8") as f:
+        job = json.load(f)
+    dry = bool(args.dry or job.get("dry"))
+    clean_obsolete = bool(job.get("clean_obsolete", True))
+    overwrite_edited = bool(job.get("overwrite_edited", False))
+    global_force = bool(job.get("force", False))
+    state_path = args.state or job.get("state_path") or ""
+    paths = locate_paths(args, cfg)
+    recs_all = load_records_db(paths)
+    meta = load_books_meta(paths["books_db"])
+    state = read_state(state_path)
+    st_books = state.setdefault("books", {})
+    cfg["book_dir"] = cfg.get("book_dir") or paths["book_dir"]
+    vault = cfg.get("vault") or job.get("vault") or ""
+    if not vault:
+        raise ValueError("缺少 vault 路径")
+    cfg["vault"] = vault
+
+    css_status = "skip"
+    if not dry:
+        try:
+            css_status = K.sync_css(cfg)
+        except Exception:
+            css_status = "error"
+
+    by_book = defaultdict(list)
+    for r in recs_all:
+        by_book[r["bookKey"]].append(r)
+    names = {}
+    for bk, rs in by_book.items():
+        bm = meta.get(bk) or {}
+        names[bk] = bm.get("name") or (rs[0]["bookName"] if rs else "未命名")
+
+    report = {"ok": True, "dry": dry, "css": css_status, "books": [],
+              "totals": defaultdict(int)}
+    totals = report["totals"]
+
+    for ent in job.get("books") or []:
+        bk = str(ent.get("key") or "")
+        if not bk:
+            continue
+        bname = (ent.get("name") or names.get(bk) or (meta.get(bk) or {}).get("name") or "未命名")
+        names[bk] = bname
+        res = {"key": bk, "name": bname, "target": ent.get("target") or "",
+               "status": "ok", "created": [], "updated": [], "unchanged": 0,
+               "locked": [], "edited": [], "existing": [], "errors": [],
+               "obsolete_removed": [], "obsolete_kept": [], "files": []}
+        try:
+            target_rel = (ent.get("target") or "").strip()
+            target = _resolve_target(vault, target_rel)
+            res["target"] = target_rel
+            book_recs = by_book.get(bk) or []
+            books, names2 = K.group_by_book(book_recs)
+            cfg2 = dict(cfg)
+            if bk not in books:
+                books[bk] = {}
+            roots, flat, mode = K.prepare_book(books, names, bk, cfg2)
+            plan = ent.get("plan") or {}
+            picked, plan_desc = _select_picked(roots, plan, cfg2)
+            res["plan"] = plan_desc
+            res["mode"] = mode
+
+            # 文件名（和旧 run() 一致）
+            used = set()
+            for n in picked:
+                raw = K.fill(cfg2["filename"], {
+                    "num": n.num if n.num is not None else "",
+                    "chapter": K.safe_name(n.rest),
+                    "title": K.safe_name(n.title),
+                    "book": K.safe_name(bname),
+                    "level": n.level,
+                }).strip()
+                raw = K.safe_name(raw)
+                if not raw.lower().endswith(".md"):
+                    raw += ".md"
+                raw = K.fit_name(target, raw)
+                base, k = raw[:-3], 2
+                while raw.lower() in used:
+                    raw = f"{base} ({k}).md"
+                    k += 1
+                used.add(raw.lower())
+                n.file = raw
+
+            preset = ((cfg2.get("book_overrides") or {}).get(bname) or {}).get("tag_preset") or cfg2.get("tag_preset")
+            cfg_local = dict(cfg2)
+            cfg_local["_preset"] = preset
+            today = time.strftime(cfg2.get("date_fmt") or "%Y-%m-%d")
+            booklink = K.resolve_book_link(cfg2, bk)
+            st_book = st_books.get(bk) or {}
+            old_files = dict(st_book.get("files") or {})
+            new_files = {}
+            key_file = {}
+            same_target = (st_book.get("target") or "") == target_rel
+            force_all = global_force or bool(ent.get("force")) or overwrite_edited
+
+            for n in picked:
+                blocks, count, tags = K.subtree_blocks(n, cfg_local, n.level)
+                if n.parent and n.parent.file:
+                    parent = (n.parent.file[:-3] if n.parent.file.lower().endswith(".md") else n.parent.file)
+                else:
+                    updir = (cfg2.get("up_dir") or "").strip().strip("/\\")
+                    parent = f"{updir}/{bname}" if updir else bname
+                nk = K.first_note_key(n)
+                ctx = {
+                    "count": count,
+                    "book": bname.replace('"', "'"),
+                    "bookKey": bk,
+                    "booklink": booklink.replace('"', "'"),
+                    "noteKey": nk,
+                    "jumplink": K.fill(cfg2.get("jump_link") or "", {"noteKey": nk}),
+                    "parent": (parent or bname).replace('"', "'"),
+                    "chapter": (n.rest or "").replace('"', "'"),
+                    "title": (n.title or "").replace('"', "'"),
+                    "num": n.num if n.num is not None else "",
+                    "level": n.level,
+                    "index": n.idx,
+                    "date": K.chapter_date(n) or today,
+                    "today": today,
+                    "tags": ", ".join(tags),
+                    "file": n.file[:-3],
+                }
+                fm = K.render_frontmatter(cfg2, ctx)
+                content = (fm.rstrip("\n") + "\n") if fm else ""
+                if blocks:
+                    content += "\n\n".join(blocks) + "\n"
+
+                fpath = os.path.join(target, n.file)
+                old = _read_text(fpath)
+                prev = old_files.get(n.file) or {}
+                prev_hash = prev.get("hash") if isinstance(prev, dict) else None
+                new_hash = sha1_text(content)
+                status = ""
+                if old is None:
+                    status = "created"
+                elif re.search(rf"^{re.escape(cfg2.get('locked_key') or 'koodo_locked')}:\s*true", old, re.M):
+                    status = "locked"
+                elif old == content:
+                    status = "unchanged"
+                elif force_all:
+                    status = "updated"
+                elif prev_hash and sha1_text(old) == prev_hash:
+                    status = "updated"
+                elif prev_hash:
+                    status = "edited"
+                else:
+                    status = "existing"
+
+                will_write = status in ("created", "updated")
+                if dry and will_write:
+                    res["would-" + status].append(n.file)
+                elif status == "created":
+                    res["created"].append(n.file)
+                elif status == "updated":
+                    res["updated"].append(n.file)
+                elif status == "unchanged":
+                    res["unchanged"] += 1
+                elif status == "locked":
+                    res["locked"].append(n.file)
+                elif status == "edited":
+                    res["edited"].append(n.file)
+                elif status == "existing":
+                    res["existing"].append(n.file)
+
+                if will_write and not dry:
+                    try:
+                        _atomic_write(fpath, content)
+                    except Exception as e:
+                        status = "error"
+                        res["errors"].append(f"{n.file}: {e}")
+                res["files"].append({"file": n.file, "status": ("would-" + status) if dry and will_write else status,
+                                     "notes": count})
+                totals["files"] += 1
+                if status in ("created", "updated"):
+                    totals["created" if status == "created" else "updated"] += 1
+                    if not dry:
+                        new_files[n.file] = {"hash": new_hash, "notes": count}
+                        for k in _keys_under(n):
+                            key_file[k] = n.file
+                elif status == "unchanged":
+                    totals["unchanged"] += 1
+                    if not dry:
+                        new_files[n.file] = {"hash": new_hash, "notes": count}
+                        for k in _keys_under(n):
+                            key_file[k] = n.file
+                elif status in ("locked", "edited", "existing"):
+                    totals[status] += 1
+                    if not dry and same_target and isinstance(prev, dict) and prev:
+                        # 保留旧的保护基线，不让手改/锁定文件下次被误覆盖
+                        new_files[n.file] = prev
+                elif status == "error":
+                    totals["errors"] += 1
+
+            # 旧文件清理（只清机器生成且内容未被改动的）
+            if same_target and not dry:
+                for fn, info in old_files.items():
+                    if fn in new_files:
+                        continue
+                    fp = os.path.join(target, fn)
+                    if not os.path.exists(fp):
+                        totals["obsolete_removed"] += 1
+                        continue
+                    old = _read_text(fp)
+                    prev_hash = (info or {}).get("hash") if isinstance(info, dict) else None
+                    if old is not None and re.search(rf"^{re.escape(cfg2.get('locked_key') or 'koodo_locked')}:\s*true", old, re.M):
+                        res["obsolete_kept"].append(fn)
+                        totals["obsolete_kept"] += 1
+                        new_files[fn] = info
+                        continue
+                    if old is not None and prev_hash and sha1_text(old) == prev_hash and clean_obsolete:
+                        try:
+                            trash = os.path.join(vault, ".trash", "koodo-sync", bk)
+                            os.makedirs(trash, exist_ok=True)
+                            dst = os.path.join(trash, time.strftime("%H%M%S-") + fn)
+                            os.replace(fp, dst)
+                            res["obsolete_removed"].append(fn)
+                            totals["obsolete_removed"] += 1
+                        except Exception as e:
+                            res["obsolete_kept"].append(fn)
+                            res["errors"].append(f"cleanup {fn}: {e}")
+                            totals["obsolete_kept"] += 1
+                            new_files[fn] = info
+                    else:
+                        res["obsolete_kept"].append(fn)
+                        totals["obsolete_kept"] += 1
+                        new_files[fn] = info
+            elif not dry:
+                # 目标目录变了：旧目录文件不能动，但仍保留记录提醒
+                for fn, info in old_files.items():
+                    if fn not in new_files:
+                        res["obsolete_kept"].append(fn)
+                        new_files[fn] = info
+
+            if not dry:
+                st_books[bk] = {
+                    "hash": book_hash(book_recs),
+                    "target": target_rel,
+                    "files": new_files,
+                    "key_file": key_file,
+                    "importedAt": time.strftime("%Y-%m-%d %H:%M:%S"),
+                    "plan": plan,
+                }
+        except Exception as e:
+            res["status"] = "error"
+            res["errors"].append(str(e))
+            totals["errors"] += 1
+        report["books"].append(res)
+
+    if not dry and state_path:
+        try:
+            write_state(state_path, state)
+        except Exception as e:
+            report["ok"] = False
+            report["state_error"] = str(e)
+    report["totals"] = dict(totals)
+    return report
+
+
+def cmd_locate(args, cfg):
+    if not args.key:
+        raise ValueError("--locate 需要 --key <noteKey>")
+    state = read_state(args.state or "")
+    for bk, st in (state.get("books") or {}).items():
+        kf = st.get("key_file") or {}
+        if args.key in kf:
+            return {"ok": True, "bookKey": bk, "target": st.get("target") or "",
+                    "file": kf[args.key], "key": args.key}
+    return {"ok": True, "bookKey": "", "file": "", "key": args.key}
+
+
+# ---------------------------------------------------------------- main
+
+def build_parser():
+    ap = argparse.ArgumentParser(add_help=True)
+    ap.add_argument("--catalog", action="store_true")
+    ap.add_argument("--toc", action="store_true")
+    ap.add_argument("--notes", action="store_true")
+    ap.add_argument("--job")
+    ap.add_argument("--locate", action="store_true")
+    ap.add_argument("--key")
+    ap.add_argument("--book")
+    ap.add_argument("--all", action="store_true")
+    ap.add_argument("--koodo-dir")
+    ap.add_argument("--notes-db")
+    ap.add_argument("--books-db")
+    ap.add_argument("--config")
+    ap.add_argument("--state")
+    ap.add_argument("--out")
+    ap.add_argument("--dry", action="store_true")
+    ap.add_argument("--version", action="store_true")
+    return ap
+
+
+def main():
+    ap = build_parser()
+    args = ap.parse_args()
+    out_path = args.out
+    try:
+        if args.version:
+            res = {"ok": True, "version": "0.2.0", "python": sys.version.split()[0]}
+        else:
+            base = args.config
+            if base is None:
+                cand = os.path.join(HERE, "koodo2ob.json")
+                base = cand if os.path.exists(cand) else None
+            cfg = merge_config(base)
+            if args.job and not (args.catalog or args.toc or args.notes or args.locate):
+                with open(args.job, encoding="utf-8") as jf:
+                    job_cfg = (json.load(jf).get("config") or {})
+                cfg = merge_config(base, job_cfg)
+                res = cmd_job(args, cfg)
+            elif args.catalog:
+                res = cmd_catalog(args, cfg)
+            elif args.toc:
+                res = cmd_toc(args, cfg)
+            elif args.notes:
+                res = cmd_notes(args, cfg)
+            elif args.locate:
+                res = cmd_locate(args, cfg)
+            else:
+                res = {"ok": False, "error": "没有指定命令（--catalog / --toc / --notes / --job）"}
+    except Exception as e:
+        res = {"ok": False, "error": str(e), "trace": traceback.format_exc()}
+
+    if out_path:
+        os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
+        tmp = out_path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(res, f, ensure_ascii=False)
+        os.replace(tmp, out_path)
+    else:
+        try:
+            sys.stdout.reconfigure(encoding="utf-8")
+        except Exception:
+            pass
+        print(json.dumps(res, ensure_ascii=False))
+    if not res.get("ok", True):
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()

@@ -10,7 +10,10 @@ import {
   parseTagPresets,
 } from './settings-data';
 
-const CALIBRE_DOWNLOAD_URL = 'https://calibre-ebook.com/download';
+const CALIBRE_DOWNLOAD_URL: Record<string, string> = {
+  'zh-cn': 'https://calibre-ebook.com/zh_CN/download',
+  en: 'https://calibre-ebook.com/download',
+};
 
 export class KoodoSyncSettingTab extends PluginSettingTab {
   plugin: KoodoSyncPlugin;
@@ -78,7 +81,7 @@ export class KoodoSyncSettingTab extends PluginSettingTab {
       })
       .addButton((btn) => {
         btn.setButtonText(t('settings.calibre.download')).onClick(() => {
-          window.open(CALIBRE_DOWNLOAD_URL, '_blank');
+          window.open(CALIBRE_DOWNLOAD_URL[plugin.locale] || CALIBRE_DOWNLOAD_URL.en, '_blank');
         });
       });
     void calibreSetting;
@@ -211,6 +214,16 @@ export class KoodoSyncSettingTab extends PluginSettingTab {
 
     // ------------------------------------------------------------ 同步（本阶段只保存设置）
     new Setting(containerEl).setName(t('settings.sync.heading')).setHeading();
+
+    new Setting(containerEl)
+      .setName(t('settings.createEmpty.name'))
+      .setDesc(t('settings.createEmpty.desc'))
+      .addToggle((tg) => {
+        tg.setValue(s.createEmpty).onChange(async (v) => {
+          s.createEmpty = v;
+          await plugin.saveSettings();
+        });
+      });
 
     new Setting(containerEl)
       .setName(t('settings.autoSync.name'))

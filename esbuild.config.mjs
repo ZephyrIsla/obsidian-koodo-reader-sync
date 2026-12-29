@@ -16,10 +16,14 @@ const prod = process.argv[2] === 'production';
 const pyEmbedPlugin = {
   name: 'py-embed',
   setup(build) {
-    build.onResolve({ filter: /^virtual:python:/ }, (args) => ({
-      path: path.resolve(root, '..', args.path.slice('virtual:python:'.length)),
-      namespace: 'py-embed',
-    }));
+    build.onResolve({ filter: /^virtual:python:/ }, (args) => {
+      const name = args.path.slice('virtual:python:'.length);
+      const inRepo = path.join(root, 'python', name);
+      return {
+        path: fs.existsSync(inRepo) ? inRepo : path.resolve(root, '..', name),
+        namespace: 'py-embed',
+      };
+    });
     build.onLoad({ filter: /.*/, namespace: 'py-embed' }, (args) => {
       const src = fs.readFileSync(args.path, 'utf8');
       return {

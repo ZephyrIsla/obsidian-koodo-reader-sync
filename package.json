@@ -1,11 +1,12 @@
 {
   "name": "koodo-reader-sync",
   "version": "0.1.0",
-  "description": "Obsidian plugin: sync highlights and notes from Koodo Reader into your vault.",
+  "description": "Import highlights and notes from Koodo Reader into chapter notes, with a shelf and notes panel.",
   "main": "main.js",
   "scripts": {
-    "dev": "node esbuild.config.mjs",
-    "build": "node ./node_modules/typescript/bin/tsc -noEmit -skipLibCheck && node esbuild.config.mjs production",
+    "sync-python": "node scripts/sync-python.mjs",
+    "dev": "node scripts/sync-python.mjs && node esbuild.config.mjs",
+    "build": "node scripts/sync-python.mjs && node ./node_modules/typescript/bin/tsc -noEmit -skipLibCheck && node esbuild.config.mjs production",
     "typecheck": "node ./node_modules/typescript/bin/tsc -noEmit -skipLibCheck"
   },
   "keywords": [
@@ -13,7 +14,7 @@
     "koodo-reader",
     "highlights"
   ],
-  "author": "Koodo Sync",
+  "author": "ZephyrIsla",
   "license": "MIT",
   "devDependencies": {
     "@types/node": "^22.0.0",
