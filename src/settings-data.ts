@@ -21,6 +21,8 @@ export const DEFAULT_TAG_PRESETS: TagPresets = {
 };
 
 export type ShelfViewMode = 'cover' | 'card' | 'list';
+export type ShelfSortKey = 'progress' | 'name';
+export type ShelfSortOrder = 'asc' | 'desc';
 
 export interface KoodoSyncSettings {
   language: LanguageSetting;
@@ -41,6 +43,10 @@ export interface KoodoSyncSettings {
   syncIntervalUnit: 'min' | 'h';
   /** 书架视图上次选的展示方式（封面 / 卡片 / 列表） */
   shelfView: ShelfViewMode;
+  /** 书架全局排序字段（书架与高亮/笔记页的图书筛选面板共用） */
+  shelfSort: ShelfSortKey;
+  /** 书架全局排序方向 */
+  shelfSortOrder: ShelfSortOrder;
   /** 最近一次同步完成的时间（ISO 字符串）；空 = 从未同步 */
   lastSyncAt: string;
   /** 可选：库内「总索引页」路径，填了书架顶部才显示打开按钮 */
@@ -60,6 +66,8 @@ export const DEFAULT_SETTINGS: KoodoSyncSettings = {
   syncIntervalValue: 30,
   syncIntervalUnit: 'min',
   shelfView: 'cover',
+  shelfSort: 'progress',
+  shelfSortOrder: 'desc',
   lastSyncAt: '',
   indexPage: '',
 };
@@ -131,6 +139,8 @@ export function normalizeSettings(raw: any): KoodoSyncSettings {
     syncIntervalValue: interval,
     syncIntervalUnit: r.syncIntervalUnit === 'h' ? 'h' : 'min',
     shelfView: r.shelfView === 'card' || r.shelfView === 'list' || r.shelfView === 'cover' ? r.shelfView : 'cover',
+    shelfSort: r.shelfSort === 'name' ? 'name' : 'progress',
+    shelfSortOrder: r.shelfSortOrder === 'asc' ? 'asc' : 'desc',
     lastSyncAt: typeof r.lastSyncAt === 'string' ? r.lastSyncAt.trim() : '',
     indexPage: typeof r.indexPage === 'string' ? r.indexPage.trim() : '',
   };

@@ -243,9 +243,9 @@ def load_records_db(paths, book_key=None):
         if typ not in ("text", "markdown"):
             continue
         text = K.soft(str(d.get("text") or ""))
-        notes = K.soft(str(d.get("notes") or ""))
-        if notes in ("annotation",):
-            notes = ""
+        raw_notes = K.soft(str(d.get("notes") or ""))
+        is_annotation = raw_notes == "annotation"
+        notes = "" if is_annotation else raw_notes
         if not text.strip() and not notes.strip():
             continue
         seen.add(key)
@@ -254,6 +254,7 @@ def load_records_db(paths, book_key=None):
         style, color = norm_color(d.get("color"))
         s, e, page = parse_range_db(d.get("range"))
         tags = parse_tags(d.get("tag"))
+        kind = "annotation" if is_annotation else ("note" if notes.strip() else "highlight")
         recs.append({
             "key": key,
             "bookKey": bk,
@@ -264,6 +265,8 @@ def load_records_db(paths, book_key=None):
             "docCfi": parse_cfi_doc(d.get("cfi")),
             "text": text,
             "notes": notes,
+            "kind": kind,
+            "noteType": typ if typ in ("markdown", "html") else "text",
             "tag": ",".join(tags),
             "tags": tags,
             "color": color,
@@ -308,20 +311,307 @@ def write_state(path, state):
     os.replace(tmp, path)
 
 
+# ---------------------------------------------------------------- Koodo 配置
+# Koodo 2.5.x 把书架 / 阅读进度 / 标签等配置写进 Electron 的 localStorage（LevelDB），
+# 数据目录下的 config/config.json 只是旧版遗留（可能是几个月前的旧值）。
+# 这里用纯标准库读 Chromium LocalStorage LevelDB（.ldb SSTable + .log WAL，含 Snappy 解压），
+# 读不到再退回 config.json。
+
+_LDB_MAGIC = b"\x57\xfb\x80\x8b\x24\x75\x47\xdb"
+_LS_CONFIG_KEYS = ("shelfList", "sortedShelfList", "recordLocation", "favoriteBooks", "deletedBooks", "noteTags")
+
+
+def _varint(buf, i):
+    result, shift = 0, 0
+    while True:
+        b = buf[i]
+        i += 1
+        result |= (b & 0x7F) << shift
+        if not (b & 0x80):
+            return result, i
+        shift += 7
+        if shift > 70:
+            raise ValueError("varint too long")
+
+
+def _snappy_decompress(data):
+    n, shift, i = 0, 0, 0
+    while True:
+        b = data[i]
+        i += 1
+        n |= (b & 0x7F) << shift
+        if not (b & 0x80):
+            break
+        shift += 7
+    out = bytearray()
+    while i < len(data):
+        tag = data[i]
+        i += 1
+        typ = tag & 3
+        if typ == 0:
+            ln = tag >> 2
+            if ln < 60:
+                ln += 1
+            else:
+                extra = ln - 59
+                ln = int.from_bytes(data[i:i + extra], "little") + 1
+                i += extra
+            out += data[i:i + ln]
+            i += ln
+        else:
+            if typ == 1:
+                ln = ((tag >> 2) & 7) + 4
+                off = ((tag >> 5) << 8) | data[i]
+                i += 1
+            elif typ == 2:
+                ln = (tag >> 2) + 1
+                off = int.from_bytes(data[i:i + 2], "little")
+                i += 2
+            else:
+                ln = (tag >> 2) + 1
+                off = int.from_bytes(data[i:i + 4], "little")
+                i += 4
+            if off <= 0 or off > len(out):
+                raise ValueError("bad snappy copy offset")
+            start = len(out) - off
+            for k in range(ln):
+                out.append(out[start + k])
+    if len(out) != n:
+        raise ValueError("snappy length mismatch")
+    return bytes(out)
+
+
+def _ldb_block(data, off, size):
+    raw = data[off:off + size]
+    ctype = data[off + size]
+    if ctype == 0:
+        blk = raw
+    elif ctype == 1:
+        blk = _snappy_decompress(raw)
+    else:
+        raise ValueError("unsupported block compression %s" % ctype)
+    return blk
+
+
+def _ldb_block_entries(blk):
+    if len(blk) < 4:
+        return
+    num_restarts = int.from_bytes(blk[-4:], "little")
+    limit = len(blk) - 4 - num_restarts * 4
+    if limit < 0:
+        return
+    i, prev = 0, b""
+    while i < limit:
+        shared, i = _varint(blk, i)
+        non_shared, i = _varint(blk, i)
+        vlen, i = _varint(blk, i)
+        if i + non_shared + vlen > limit:
+            break
+        key = prev[:shared] + blk[i:i + non_shared]
+        i += non_shared
+        val = blk[i:i + vlen]
+        i += vlen
+        yield key, val
+        prev = key
+
+
+def _ldb_handle(buf, i):
+    off, i = _varint(buf, i)
+    size, i = _varint(buf, i)
+    return (off, size), i
+
+
+def _read_ldb_file(path):
+    data = open(path, "rb").read()
+    if len(data) < 48 or data[-8:] != _LDB_MAGIC:
+        return []
+    footer = data[-48:]
+    _, j = _ldb_handle(footer, 0)
+    idx_h, _ = _ldb_handle(footer, j)
+    index_blk = _ldb_block(data, idx_h[0], idx_h[1])
+    out = []
+    for _ikey, ival in _ldb_block_entries(index_blk):
+        data_h, _ = _ldb_handle(ival, 0)
+        blk = _ldb_block(data, data_h[0], data_h[1])
+        for k, v in _ldb_block_entries(blk):
+            if len(k) >= 8:
+                tag = int.from_bytes(k[-8:], "little")
+                out.append((tag >> 8, k[:-8], tag & 0xFF, v))
+    return out
+
+
+def _read_ldb_log(path):
+    data = open(path, "rb").read()
+    recs = []
+    pos = 0
+    pending = b""
+    while pos + 7 <= len(data):
+        rem = 32768 - (pos % 32768)
+        if rem < 7:
+            pos += rem
+            continue
+        length = data[pos + 4] | (data[pos + 5] << 8)
+        typ = data[pos + 6]
+        if pos + 7 + length > len(data):
+            break
+        payload = data[pos + 7:pos + 7 + length]
+        pos += 7 + length
+        if typ == 0 or length == 0:
+            continue
+        if typ == 1:
+            batch = payload
+        elif typ == 2:
+            pending = payload
+            continue
+        elif typ == 3:
+            pending += payload
+            continue
+        elif typ == 4:
+            batch = pending + payload
+            pending = b""
+        else:
+            continue
+        if len(batch) < 12:
+            continue
+        seq = int.from_bytes(batch[:8], "little")
+        count = int.from_bytes(batch[8:12], "little")
+        i = 12
+        for c in range(count):
+            if i >= len(batch):
+                break
+            tag = batch[i]
+            i += 1
+            klen, i = _varint(batch, i)
+            key = batch[i:i + klen]
+            i += klen
+            if tag == 1:
+                vlen, i = _varint(batch, i)
+                val = batch[i:i + vlen]
+                i += vlen
+                recs.append((seq + c, key, 1, val))
+            elif tag == 0:
+                recs.append((seq + c, key, 0, b""))
+            else:
+                break
+    return recs
+
+
+def _read_leveldb_latest(dirpath):
+    allrecs = []
+    try:
+        names = os.listdir(dirpath)
+    except Exception:
+        return {}
+    for name in names:
+        p = os.path.join(dirpath, name)
+        try:
+            if name.endswith(".ldb"):
+                allrecs.extend(_read_ldb_file(p))
+            elif name.endswith(".log"):
+                allrecs.extend(_read_ldb_log(p))
+        except Exception as e:
+            sys.stderr.write("[bridge] localStorage 分片读不动 %s: %s\n" % (name, e))
+    allrecs.sort(key=lambda x: x[0])
+    latest = {}
+    for seq, key, typ, val in allrecs:
+        latest[key] = (seq, typ, val)
+    return latest
+
+
+def _decode_ls_value(v):
+    if not v:
+        return ""
+    if v[0] == 0:
+        return v[1:].decode("utf-16-le", "replace")
+    return v[1:].decode("latin-1", "replace")
+
+
+def _localstorage_dirs():
+    out = []
+    env = os.environ.get("KOODO_LOCALSTORAGE_DIR")
+    if env:
+        out.append(env)
+    home = os.path.expanduser("~")
+    appdata = os.environ.get("APPDATA")
+    names = ("koodo-reader", "Koodo Reader")
+    if appdata:
+        for n in names:
+            out.append(os.path.join(appdata, n, "Local Storage", "leveldb"))
+    if sys.platform == "darwin":
+        for n in names:
+            out.append(os.path.join(home, "Library", "Application Support", n, "Local Storage", "leveldb"))
+    elif sys.platform != "win32":
+        xdg = os.environ.get("XDG_CONFIG_HOME") or os.path.join(home, ".config")
+        for n in names:
+            out.append(os.path.join(xdg, n, "Local Storage", "leveldb"))
+    return out
+
+
+def read_localstorage_config():
+    """读 Electron localStorage 里 Koodo 的配置；返回 None 表示找不到可读的存储。"""
+    for d in _localstorage_dirs():
+        if not os.path.isdir(d):
+            continue
+        latest = _read_leveldb_latest(d)
+        if not latest:
+            continue
+        found = {}
+        for rawkey, (seq, typ, val) in latest.items():
+            if typ != 1:
+                continue
+            try:
+                ks = rawkey.decode("latin-1", "ignore")
+            except Exception:
+                continue
+            name = ks.split("\x01")[-1]
+            if name not in _LS_CONFIG_KEYS:
+                continue
+            try:
+                raw = _decode_ls_value(val)
+                found[name] = json.loads(raw)
+            except Exception:
+                # 有些浏览器值没有带编码字节前缀，直接按 JSON 试一次
+                try:
+                    found[name] = json.loads(raw[1:] if raw[:1] in ("\x00", "\x01") else raw)
+                except Exception:
+                    pass
+        if found:
+            sys.stderr.write("[bridge] Koodo 配置来自 localStorage: %s\n" % d)
+            return found
+    return None
+
+
+def _parse_json_fields(d):
+    for k in ("recordLocation", "favoriteBooks", "shelfList", "sortedShelfList", "deletedBooks", "noteTags"):
+        if isinstance(d.get(k), str):
+            try:
+                d[k] = json.loads(d[k])
+            except Exception:
+                d[k] = [] if k in ("sortedShelfList", "deletedBooks", "noteTags") else {}
+    return d
+
+
 def read_koodo_config(koodo_dir):
+    d = {}
     p = os.path.join(koodo_dir, "config", "config.json")
     try:
         with open(p, encoding="utf-8") as f:
-            d = json.load(f)
-        for k in ("recordLocation", "favoriteBooks", "shelfList", "deletedBooks"):
-            if isinstance(d.get(k), str):
-                try:
-                    d[k] = json.loads(d[k])
-                except Exception:
-                    d[k] = {}
-        return d if isinstance(d, dict) else {}
+            legacy = json.load(f)
+        if isinstance(legacy, dict):
+            d = _parse_json_fields(legacy)
     except Exception:
-        return {}
+        d = {}
+    try:
+        ls = read_localstorage_config()
+    except Exception as e:
+        sys.stderr.write("[bridge] 读 localStorage 失败，用 config.json 旧值: %s\n" % e)
+        ls = None
+    if ls:
+        for k, v in ls.items():
+            # 只覆盖真正读到的键；localStorage 里的空 dict 不覆盖旧值（旧版没有该键）
+            if v is not None and not (isinstance(v, (dict, list)) and len(v) == 0 and d.get(k)):
+                d[k] = v
+    return d
 
 
 def progress_map(koodo_cfg):
@@ -415,12 +705,22 @@ def cmd_catalog(args, cfg):
         fav_set = set()
     shelves = kcfg.get("shelfList") if isinstance(kcfg.get("shelfList"), dict) else {}
     book_shelves = defaultdict(list)
-    shelf_order = []
     for sname, keys in shelves.items():
         if isinstance(keys, list):
-            shelf_order.append({"name": sname, "total": len(keys)})
             for bk in keys:
                 book_shelves[bk].append(sname)
+    # 书架顺序跟 Koodo 侧边栏一致：sortedShelfList 优先，其余按 shelfList 键补后面
+    sorted_names = kcfg.get("sortedShelfList") if isinstance(kcfg.get("sortedShelfList"), list) else []
+    seen_names = set()
+    shelf_order = []
+    for sname in list(sorted_names) + list(shelves.keys()):
+        if not isinstance(sname, str) or sname in seen_names or sname not in shelves:
+            continue
+        keys = shelves.get(sname)
+        if not isinstance(keys, list):
+            continue
+        seen_names.add(sname)
+        shelf_order.append({"name": sname, "total": len(keys)})
 
     by_book = defaultdict(list)
     for r in recs:
@@ -502,9 +802,17 @@ def cmd_notes(args, cfg):
     paths = locate_paths(args, cfg)
     recs = load_records_db(paths, args.book or None)
     meta = load_books_meta(paths["books_db"])
+    kcfg = read_koodo_config(paths["koodo_dir"])
     out = []
+    seen_tags = []
     for r in recs:
+        kind = r.get("kind") or ("note" if r["notes"].strip() else "highlight")
+        if kind == "annotation":
+            continue
         bm = meta.get(r["bookKey"]) or {}
+        for t in r.get("tags") or []:
+            if t not in seen_tags:
+                seen_tags.append(t)
         out.append({
             "key": r["key"],
             "bookKey": r["bookKey"],
@@ -512,8 +820,10 @@ def cmd_notes(args, cfg):
             "chapter": r["chapter"],
             "chapterIndex": r["chapterIndex"],
             "date": r["date"],
+            "kind": kind,
             "text": r["text"],
             "notes": r["notes"],
+            "noteType": r.get("noteType") or "text",
             "color": r["color"],
             "style": r["style"],
             "tags": r["tags"],
@@ -521,7 +831,12 @@ def cmd_notes(args, cfg):
             "hasNote": bool(r["notes"].strip()),
         })
     out.sort(key=lambda x: int(x["key"]) if str(x["key"]).isdigit() else 0, reverse=True)
-    return {"ok": True, "count": len(out), "notes": out}
+    # 标签2：Koodo 自带的 noteTags 列表在前，笔记里出现过的额外标签补在后面
+    koodo_tags = [str(x) for x in (kcfg.get("noteTags") or []) if str(x).strip()]
+    for t in seen_tags:
+        if t not in koodo_tags:
+            koodo_tags.append(t)
+    return {"ok": True, "count": len(out), "koodoTags": koodo_tags, "notes": out}
 
 
 # ---------------------------------------------------------------- toc

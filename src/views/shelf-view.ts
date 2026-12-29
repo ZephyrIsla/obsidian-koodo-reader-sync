@@ -13,9 +13,12 @@ import {
   type ShelfCatalog,
   type ShelfNav,
   type ShelfViewMode,
+  type SortOrder,
   type SortKey,
   type StatusFilter,
 } from '../shelf/data';
+import type { NoteKind } from '../notes/data';
+import { NotesPage } from './notes-page';
 
 export const VIEW_TYPE_SHELF = 'koodo-shelf';
 
@@ -23,7 +26,6 @@ interface ShelfUiState {
   nav: ShelfNav;
   query: string;
   status: StatusFilter;
-  sort: SortKey;
 }
 
 const SORT_KEYS: SortKey[] = ['progress', 'name'];
@@ -58,6 +60,7 @@ export class ShelfView extends ItemView {
   private batchEl: HTMLElement | null = null;
   private contentWrap: HTMLElement | null = null;
 
+  private notesPage: NotesPage;
   private catalog: ShelfCatalog | null = null;
   private loading = false;
   private error = '';
@@ -65,7 +68,7 @@ export class ShelfView extends ItemView {
   private loadSeq = 0;
   private unsub: (() => void) | null = null;
 
-  private ui: ShelfUiState = { nav: { type: 'all' }, query: '', status: 'all', sort: 'progress' };
+  private ui: ShelfUiState = { nav: { type: 'all' }, query: '', status: 'all' };
   private selected = new Set<string>();
   private cardEls = new Map<string, HTMLElement>();
   /** 当前列表里实际显示出来的书（全选只针对它们） */
@@ -74,6 +77,11 @@ export class ShelfView extends ItemView {
   constructor(leaf: WorkspaceLeaf, plugin: KoodoSyncPlugin) {
     super(leaf);
     this.plugin = plugin;
+    this.notesPage = new NotesPage({
+      plugin,
+      getCatalog: () => this.catalog,
+      onOpenSettings: () => this.openSettings(),
+    });
   }
 
   getViewType(): string {
@@ -108,6 +116,7 @@ export class ShelfView extends ItemView {
       this.unsub();
       this.unsub = null;
     }
+    this.notesPage.hide();
     this.coverCache.dispose();
     this.cardEls.clear();
     this.root = null;
@@ -129,9 +138,44 @@ export class ShelfView extends ItemView {
     this.toolbarEl = main.createDiv({ cls: 'koodo-toolbar' });
     this.batchEl = main.createDiv({ cls: 'koodo-batch is-hidden' });
     this.contentWrap = main.createDiv({ cls: 'koodo-content' });
-    this.buildToolbar();
     this.renderSidebar();
-    this.updateToolbarState();
+    this.renderMode();
+  }
+
+  /** 我的笔记 / 我的高亮 → Koodo 风格笔记页；其余 → 书架书籍视图 */
+  private notesKind(): NoteKind | null {
+    if (this.ui.nav.type === 'highlights') return 'highlight';
+    if (this.ui.nav.type === 'notes') return 'note';
+    return null;
+  }
+
+  private sortKey(): SortKey {
+    return this.plugin.settings.shelfSort === 'name' ? 'name' : 'progress';
+  }
+
+  private sortOrder(): SortOrder {
+    return this.plugin.settings.shelfSortOrder === 'asc' ? 'asc' : 'desc';
+  }
+
+  private async saveShelfSettings(): Promise<void> {
+    try {
+      await this.plugin.saveSettings();
+    } catch (e) {
+      console.error('[koodo-sync] save settings failed:', e);
+    }
+  }
+
+  private renderMode(): void {
+    const kind = this.notesKind();
+    if (kind && this.toolbarEl && this.contentWrap) {
+      this.batchEl?.addClass('is-hidden');
+      this.notesPage.show(kind, this.toolbarEl, this.contentWrap);
+      return;
+    }
+    this.notesPage.hide();
+    this.toolbarEl?.removeClass('koodo-notes-toolbar-bar');
+    this.contentWrap?.removeClass('koodo-notes-mode');
+    this.buildToolbar();
     this.renderBatch();
     this.renderContent();
   }
@@ -175,9 +219,25 @@ export class ShelfView extends ItemView {
       const opt = sortSel.createEl('option', { text: this.t(s === 'name' ? 'shelf.sort.name' : 'shelf.sort.progress') });
       opt.value = s;
     }
-    sortSel.value = this.ui.sort;
+    sortSel.value = this.sortKey();
     sortSel.addEventListener('change', () => {
-      this.ui.sort = sortSel.value as SortKey;
+      this.plugin.settings.shelfSort = sortSel.value === 'name' ? 'name' : 'progress';
+      void this.saveShelfSettings();
+      this.renderContent();
+    });
+
+    const orderSel = bar.createEl('select', {
+      cls: 'koodo-select koodo-select-order',
+      attr: { 'aria-label': this.t('shelf.sort.order') },
+    });
+    for (const o of ['desc', 'asc'] as SortOrder[]) {
+      const opt = orderSel.createEl('option', { text: this.t(o === 'asc' ? 'shelf.order.asc' : 'shelf.order.desc') });
+      opt.value = o;
+    }
+    orderSel.value = this.sortOrder();
+    orderSel.addEventListener('change', () => {
+      this.plugin.settings.shelfSortOrder = orderSel.value === 'asc' ? 'asc' : 'desc';
+      void this.saveShelfSettings();
       this.renderContent();
     });
 
@@ -277,7 +337,7 @@ export class ShelfView extends ItemView {
     if (!sb) return;
     sb.empty();
     const cat = this.catalog;
-    const counts = cat ? navCounts(cat) : { all: 0, highlights: 0, notes: 0, favorite: 0, shelves: [] };
+    const counts = cat ? navCounts(cat) : { all: 0, highlights: 0, notes: 0, shelves: [] };
     const nav = this.ui.nav;
 
     sb.createDiv({ cls: 'koodo-sb-title', text: this.t('shelf.title') });
@@ -291,15 +351,11 @@ export class ShelfView extends ItemView {
       return item;
     };
 
-    // 顺序跟 Koodo 侧边栏一致：全部图书 → 我的喜爱 → 我的笔记 → 我的高亮 → 我的书架
+    // 顺序跟 Koodo 侧边栏一致：全部图书 → 我的笔记 → 我的高亮 → 我的书架
+    // （我们的书架不做收藏功能，不显示「我的喜爱」）
     addItem(this.t('shelf.nav.all'), counts.all, nav.type === 'all', '', () => {
       this.setNav({ type: 'all' });
     });
-    if (counts.favorite > 0) {
-      addItem(this.t('shelf.nav.favorite'), counts.favorite, nav.type === 'favorite', '', () => {
-        this.setNav({ type: 'favorite' });
-      });
-    }
     if (counts.notes > 0) {
       addItem(this.t('shelf.nav.notes'), counts.notes, nav.type === 'notes', '', () => {
         this.setNav({ type: 'notes' });
@@ -323,8 +379,7 @@ export class ShelfView extends ItemView {
     this.ui.nav = nav;
     this.selected.clear();
     this.renderSidebar();
-    this.renderContent();
-    this.renderBatch();
+    this.renderMode();
   }
 
   private navStillValid(nav: ShelfNav, cat: ShelfCatalog): boolean {
@@ -332,7 +387,6 @@ export class ShelfView extends ItemView {
     if (nav.type === 'all') return counts.all > 0;
     if (nav.type === 'highlights') return counts.highlights > 0;
     if (nav.type === 'notes') return counts.notes > 0;
-    if (nav.type === 'favorite') return counts.favorite > 0;
     return counts.shelves.some((s) => s.name === nav.name);
   }
 
@@ -459,14 +513,18 @@ export class ShelfView extends ItemView {
       this.busy = this.plugin.isBusy();
       this.root.toggleClass('is-busy', this.busy);
       this.renderSidebar();
-      this.updateToolbarState();
-      this.renderContent();
-      this.renderBatch();
+      if (this.notesKind()) {
+        this.notesPage.refreshCatalog();
+      } else {
+        this.updateToolbarState();
+        this.renderContent();
+        this.renderBatch();
+      }
     } catch (e) {
       if (seq !== this.loadSeq || !this.root) return;
       this.loading = false;
       this.error = this.plugin.describeError(e);
-      this.renderContent();
+      if (!this.notesKind()) this.renderContent();
     }
   }
 
@@ -475,23 +533,31 @@ export class ShelfView extends ItemView {
     if (reason === 'start') {
       this.busy = true;
       this.root.addClass('is-busy');
-      this.updateToolbarState();
-      this.renderBatch();
+      if (!this.notesKind()) {
+        this.updateToolbarState();
+        this.renderBatch();
+      }
       return;
     }
     if (reason === 'end') {
       this.busy = this.plugin.isBusy();
       this.root.toggleClass('is-busy', this.busy);
-      this.updateToolbarState();
-      this.renderBatch();
+      if (!this.notesKind()) {
+        this.updateToolbarState();
+        this.renderBatch();
+      }
       void this.reloadCatalog();
       return;
     }
     // locale：重建带文案的静态控件并重绘
-    this.buildToolbar();
     this.renderSidebar();
-    this.renderContent();
-    this.renderBatch();
+    if (this.notesKind()) {
+      this.notesPage.renderAll();
+    } else {
+      this.buildToolbar();
+      this.renderContent();
+      this.renderBatch();
+    }
   }
 
   // ------------------------------------------------------------ 内容区
@@ -527,9 +593,9 @@ export class ShelfView extends ItemView {
       this.updateSelectAllBtn();
       return;
     }
-    const books = visibleBooks(cat.books, this.ui);
+    const books = visibleBooks(cat.books, { ...this.ui, sort: this.sortKey(), order: this.sortOrder() });
     if (!books.length) {
-      const navOnly = visibleBooks(cat.books, { ...this.ui, query: '', status: 'all' });
+      const navOnly = visibleBooks(cat.books, { ...this.ui, query: '', status: 'all', sort: this.sortKey(), order: this.sortOrder() });
       const msg = navOnly.length ? this.t('shelf.empty.filter') : this.t('shelf.empty.nav');
       wrap.createDiv({ cls: 'koodo-empty', text: msg });
       this.updateSelectAllBtn();

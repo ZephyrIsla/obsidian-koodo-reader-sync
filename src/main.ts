@@ -7,6 +7,7 @@ import { resolveLocale, translate, type Locale, type MessageKey } from './i18n';
 import { KoodoSyncSettings, normalizeSettings, safeName } from './settings-data';
 import { KoodoSyncSettingTab } from './settings-tab';
 import { formatLocalTime, normalizeCatalog, parseUpTarget, type ShelfCatalog } from './shelf/data';
+import { normalizeNotesResponse, type NotesData } from './notes/data';
 import { buildJob, collectErrors, type JobReport, type SyncBookRef } from './sync';
 import { ShelfView, VIEW_TYPE_SHELF } from './views/shelf-view';
 
@@ -236,6 +237,12 @@ export default class KoodoSyncPlugin extends Plugin {
   async fetchCatalog(): Promise<ShelfCatalog> {
     const raw = await this.bridge.call<any>(['--catalog', '--state', this.statePath()], { timeoutMs: 120000 });
     return normalizeCatalog(raw);
+  }
+
+  /** 高亮 / 笔记面板的数据：一次拿全量 notes.db 标注（7487 条量级，约 1–2 秒） */
+  async fetchNotes(): Promise<NotesData> {
+    const raw = await this.bridge.call<any>(['--notes'], { timeoutMs: 120000 });
+    return normalizeNotesResponse(raw);
   }
 
   /** 调桥接 --job，把给定书按当前设置（默认颗粒度、outDir）同步进库 */
