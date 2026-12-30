@@ -318,7 +318,7 @@ def write_state(path, state):
 # 读不到再退回 config.json。
 
 _LDB_MAGIC = b"\x57\xfb\x80\x8b\x24\x75\x47\xdb"
-_LS_CONFIG_KEYS = ("shelfList", "sortedShelfList", "recordLocation", "favoriteBooks", "deletedBooks", "noteTags")
+_LS_CONFIG_KEYS = ("shelfList", "sortedShelfList", "recordLocation", "favoriteBooks", "deletedBooks", "noteTags", "recentBooks")
 
 
 def _varint(buf, i):
@@ -582,12 +582,12 @@ def read_localstorage_config():
 
 
 def _parse_json_fields(d):
-    for k in ("recordLocation", "favoriteBooks", "shelfList", "sortedShelfList", "deletedBooks", "noteTags"):
+    for k in ("recordLocation", "favoriteBooks", "shelfList", "sortedShelfList", "deletedBooks", "noteTags", "recentBooks"):
         if isinstance(d.get(k), str):
             try:
                 d[k] = json.loads(d[k])
             except Exception:
-                d[k] = [] if k in ("sortedShelfList", "deletedBooks", "noteTags") else {}
+                d[k] = [] if k in ("sortedShelfList", "deletedBooks", "noteTags", "recentBooks") else {}
     return d
 
 
@@ -703,6 +703,12 @@ def cmd_catalog(args, cfg):
         fav_set = set(str(x) for x in fav_raw)
     else:
         fav_set = set()
+    recent = kcfg.get("recentBooks") if isinstance(kcfg.get("recentBooks"), list) else []
+    recent_rank = {}
+    for i, rk in enumerate(recent):
+        s_rk = str(rk)
+        if s_rk and s_rk not in recent_rank:
+            recent_rank[s_rk] = i
     shelves = kcfg.get("shelfList") if isinstance(kcfg.get("shelfList"), dict) else {}
     book_shelves = defaultdict(list)
     for sname, keys in shelves.items():
@@ -742,6 +748,8 @@ def cmd_catalog(args, cfg):
         rs = by_book.get(bk, [])
         bm = meta.get(bk) or {}
         nb = sum(1 for r in rs if r["notes"].strip())
+        hc = sum(1 for r in rs if (r.get("kind") or ("note" if r["notes"].strip() else "highlight")) == "highlight")
+        nc = sum(1 for r in rs if (r.get("kind") or ("note" if r["notes"].strip() else "highlight")) == "note")
         hs = book_hash(rs) if rs else ""
         st = st_books.get(bk) or {}
         imported_hash = st.get("hash") or ""
@@ -764,10 +772,13 @@ def cmd_catalog(args, cfg):
             "hasFile": bool(bp),
             "bookPath": bp or "",
             "progress": prog.get(bk, 0),
+            "recentRank": recent_rank.get(bk, -1),
             "favorite": bk in fav_set,
             "shelves": book_shelves.get(bk) or [],
             "notes": len(rs),
             "annotations": nb,
+            "highlightCount": hc,
+            "noteCount": nc,
             "chapters": len({r["chapter"] for r in rs}),
             "lastKey": last_key,
             "hash": hs,
@@ -855,6 +866,28 @@ def node_paths(roots):
     return out
 
 
+def normalize_plan(plan, default_depth=1):
+    """把前端传来的 / state 里存的颗粒度计划收敛成 {mode, depth?, selected?}。"""
+    p = plan if isinstance(plan, dict) else {}
+    mode = str(p.get("mode") or "default").lower()
+    if mode == "selected":
+        sel = []
+        seen = set()
+        for x in (p.get("selected") or []):
+            sx = str(x)
+            if sx and sx not in seen:
+                seen.add(sx)
+                sel.append(sx)
+        return {"mode": "selected", "selected": sel}
+    if mode == "depth":
+        try:
+            d = int(p.get("depth") or default_depth)
+        except Exception:
+            d = int(default_depth or 1)
+        return {"mode": "depth", "depth": max(1, min(6, d))}
+    return {"mode": "default"}
+
+
 def cmd_toc(args, cfg):
     if not args.key:
         raise ValueError("--toc 需要 --key <bookKey>")
@@ -871,9 +904,22 @@ def cmd_toc(args, cfg):
     roots, flat, mode = K.prepare_book(books, names, args.key, cfg2)
     pairs = node_paths(roots)
     path_of = {id(n): p for n, p in pairs}
+    default_depth = int(cfg.get("depth") or 1)
+    state = read_state(args.state or "")
+    saved = ((state.get("books") or {}).get(args.key) or {}).get("plan")
+    plan = normalize_plan(saved, default_depth)
 
     def serialize(n):
-        total = sum(1 for _ in K.iter_subtree(n))
+        total = 0
+        hlt = 0
+        nts = 0
+        for r in K.iter_subtree(n):
+            total += 1
+            kind = r.get("kind") or ("note" if r["notes"].strip() else "highlight")
+            if kind == "note":
+                nts += 1
+            elif kind == "highlight":
+                hlt += 1
         return {
             "path": path_of[id(n)],
             "idx": n.idx,
@@ -883,6 +929,8 @@ def cmd_toc(args, cfg):
             "rest": n.rest or "",
             "direct": len(n.recs),
             "total": total,
+            "highlights": hlt,
+            "notes": nts,
             "hasRecs": bool(total),
             "children": [serialize(c) for c in n.children],
         }
@@ -893,7 +941,8 @@ def cmd_toc(args, cfg):
         "name": names[args.key],
         "mode": {"toc": "目录", "ncx": "目录·NCX", "pdf": "PDF 目录", "fallback": "按章节"}.get(mode, mode),
         "count": len(flat),
-        "defaultDepth": int(cfg.get("depth") or 1),
+        "defaultDepth": default_depth,
+        "plan": plan,
         "tree": [serialize(r) for r in roots],
     }
 
@@ -944,22 +993,21 @@ def _resolve_target(vault, target):
 
 def _select_picked(roots, plan, cfg):
     """按计划返回 (picked, mode_desc)"""
-    flat = K.index_nodes(roots)
     depth_default = int(cfg.get("depth") or 1)
-    plan = plan or {}
-    mode = (plan.get("mode") or "default").lower()
-    create_empty = bool(cfg.get("create_empty"))
+    plan = normalize_plan(plan, depth_default)
+    ec, el = K.empty_flags(cfg)
+    mode = plan.get("mode") or "default"
     if mode == "selected":
         wanted_paths = set(plan.get("selected") or [])
         pairs = node_paths(roots)
         want = {n.idx for n, p in pairs if p in wanted_paths}
         if want:
-            picked = K.plan_nodes(roots, want, depth_default, create_empty)
+            picked = K.plan_nodes(roots, want, depth_default, create_empty_connector=ec, create_empty_leaf=el)
             return picked, "selected:%d" % len(want)
         mode = "default"
-    depth = int(plan.get("depth") or depth_default)
-    picked = K.plan_nodes(roots, None, depth, create_empty)
-    return picked, "depth:%d" % depth
+    depth = int(plan.get("depth") or depth_default) if mode == "depth" else depth_default
+    picked = K.plan_nodes(roots, None, depth, create_empty_connector=ec, create_empty_leaf=el)
+    return picked, ("depth:%d" % depth) if mode == "depth" else ("default:%d" % depth_default)
 
 
 def cmd_job(args, cfg):
@@ -983,6 +1031,7 @@ def cmd_job(args, cfg):
     if not vault:
         raise ValueError("缺少 vault 路径")
     cfg["vault"] = vault
+    K.ensure_template(cfg)
 
     css_status = "skip"
     if not dry:
@@ -1013,6 +1062,7 @@ def cmd_job(args, cfg):
                "status": "ok", "created": [], "updated": [], "unchanged": 0,
                "locked": [], "edited": [], "existing": [], "errors": [],
                "obsolete_removed": [], "obsolete_kept": [], "files": []}
+        plan = {}
         try:
             target_rel = (ent.get("target") or "").strip()
             target = _resolve_target(vault, target_rel)
@@ -1023,10 +1073,14 @@ def cmd_job(args, cfg):
             if bk not in books:
                 books[bk] = {}
             roots, flat, mode = K.prepare_book(books, names, bk, cfg2)
-            plan = ent.get("plan") or {}
+            saved_plan = ((st_books.get(bk) or {}).get("plan")) if isinstance(st_books.get(bk), dict) else None
+            raw_plan = ent.get("plan") if ent.get("plan") is not None else saved_plan
+            plan = normalize_plan(raw_plan, int(cfg2.get("depth") or 1))
+            res["plan"] = plan
             picked, plan_desc = _select_picked(roots, plan, cfg2)
-            res["plan"] = plan_desc
+            res["planDesc"] = plan_desc
             res["mode"] = mode
+            planned_names = {n.file for n in picked}
 
             # 文件名（和旧 run() 一致）
             used = set()
@@ -1054,6 +1108,8 @@ def cmd_job(args, cfg):
             cfg_local["_preset"] = preset
             today = time.strftime(cfg2.get("date_fmt") or "%Y-%m-%d")
             booklink = K.resolve_book_link(cfg2, bk)
+            # old_files 在下方清理时要用；先取出来
+
             st_book = st_books.get(bk) or {}
             old_files = dict(st_book.get("files") or {})
             new_files = {}
@@ -1068,29 +1124,31 @@ def cmd_job(args, cfg):
                 else:
                     updir = (cfg2.get("up_dir") or "").strip().strip("/\\")
                     parent = f"{updir}/{bname}" if updir else bname
-                nk = K.first_note_key(n)
+                nk = K.first_highlight_key(n)
+                latest_date, earliest_date = K.chapter_dates(n)
                 ctx = {
                     "count": count,
                     "book": bname.replace('"', "'"),
                     "bookKey": bk,
                     "booklink": booklink.replace('"', "'"),
                     "noteKey": nk,
-                    "jumplink": K.fill(cfg2.get("jump_link") or "", {"noteKey": nk}),
+                    "highlightKey": nk,
+                    "highlight_key": nk,
+                    "jumplink": K.fill(cfg2.get("jump_link") or "", {"noteKey": nk, "highlightKey": nk}),
                     "parent": (parent or bname).replace('"', "'"),
                     "chapter": (n.rest or "").replace('"', "'"),
                     "title": (n.title or "").replace('"', "'"),
                     "num": n.num if n.num is not None else "",
                     "level": n.level,
                     "index": n.idx,
-                    "date": K.chapter_date(n) or today,
+                    "date": latest_date or today,
+                    "date_latest": latest_date or today,
+                    "date_earliest": earliest_date or today,
                     "today": today,
                     "tags": ", ".join(tags),
                     "file": n.file[:-3],
                 }
-                fm = K.render_frontmatter(cfg2, ctx)
-                content = (fm.rstrip("\n") + "\n") if fm else ""
-                if blocks:
-                    content += "\n\n".join(blocks) + "\n"
+                content = K.render_document(cfg2, ctx, blocks)
 
                 fpath = os.path.join(target, n.file)
                 old = _read_text(fpath)
@@ -1115,7 +1173,7 @@ def cmd_job(args, cfg):
 
                 will_write = status in ("created", "updated")
                 if dry and will_write:
-                    res["would-" + status].append(n.file)
+                    res.setdefault("would-" + status, []).append(n.file)
                 elif status == "created":
                     res["created"].append(n.file)
                 elif status == "updated":
@@ -1158,8 +1216,25 @@ def cmd_job(args, cfg):
                 elif status == "error":
                     totals["errors"] += 1
 
-            # 旧文件清理（只清机器生成且内容未被改动的）
-            if same_target and not dry:
+            # 旧文件清理 / 预览（只清机器生成且内容未被改动的）
+            if dry:
+                for fn, info in old_files.items():
+                    if fn in planned_names:
+                        continue
+                    fp = os.path.join(target, fn)
+                    old = _read_text(fp)
+                    prev_hash = (info or {}).get("hash") if isinstance(info, dict) else None
+                    locked_key = re.escape(str(cfg2.get("locked_key") or "koodo_locked"))
+                    if old is not None and re.search(rf"^{locked_key}:\s*true", old, re.M):
+                        res["obsolete_kept"].append(fn)
+                        totals["obsolete_kept"] += 1
+                    elif old is not None and prev_hash and sha1_text(old) == prev_hash and clean_obsolete:
+                        res["obsolete_removed"].append(fn)
+                        totals["obsolete_removed"] += 1
+                    else:
+                        res["obsolete_kept"].append(fn)
+                        totals["obsolete_kept"] += 1
+            elif same_target and not dry:
                 for fn, info in old_files.items():
                     if fn in new_files:
                         continue

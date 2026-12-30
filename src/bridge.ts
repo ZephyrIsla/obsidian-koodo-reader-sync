@@ -236,7 +236,8 @@ export class KoodoBridge {
       vault: this.env.vaultPath,
       out_dir: s.outDir,
       depth: s.depth,
-      create_empty: s.createEmpty,
+      create_empty_connector: s.createEmptyConnector,
+      create_empty_leaf: s.createEmptyLeaf,
       tag_preset: s.tagPreset,
       tag_presets: s.tagPresets,
     };

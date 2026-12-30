@@ -7,13 +7,17 @@ import {
   bookFilterList,
   filterNotes,
   formatNoteTime,
-  presetTagList,
+  presetEntries,
   semanticTagOf,
   type NoteItem,
   type NoteKind,
   type NoteSortOrder,
   type NotesData,
+  type TagState,
 } from '../notes/data';
+
+const INFO_SVG =
+  '<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-info preview-icon"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4"/><path d="M12 8h.01"/></svg>';
 
 export interface NotesPageOptions {
   plugin: KoodoSyncPlugin;
@@ -37,6 +41,7 @@ export class NotesPage {
   private contentEl: HTMLElement | null = null;
   private scrollEl: HTMLElement | null = null;
   private gridEl: HTMLElement | null = null;
+  private cols: HTMLElement[] = [];
   private loadMoreEl: HTMLButtonElement | null = null;
 
   private kind: NoteKind | null = null;
@@ -49,8 +54,8 @@ export class NotesPage {
   // 筛选状态（切换 我的高亮 / 我的笔记 时重置）
   private query = '';
   private bookKey = '';
-  private semanticTags = new Set<string>();
-  private koodoTags = new Set<string>();
+  private semanticStates = new Map<string, TagState>();
+  private koodoStates = new Map<string, TagState>();
   private order: NoteSortOrder = 'desc';
   private bookPanelOpen = true;
 
@@ -83,8 +88,8 @@ export class NotesPage {
       this.kind = kind;
       this.query = '';
       this.bookKey = '';
-      this.semanticTags.clear();
-      this.koodoTags.clear();
+      this.semanticStates.clear();
+      this.koodoStates.clear();
       this.order = 'desc';
       this.bookPanelOpen = true;
       this.pageCount = 1;
@@ -107,6 +112,7 @@ export class NotesPage {
     this.contentEl = null;
     this.scrollEl = null;
     this.gridEl = null;
+    this.cols = [];
     this.loadMoreEl = null;
   }
 
@@ -213,25 +219,26 @@ export class NotesPage {
       void this.load();
     });
 
-    // 标签筛选：标签1（插件语义预设）在上、标签2（Koodo 带进来的标签）在下，固定两行
-    // 两组之间不互斥，组内也可多选
+    // 标签筛选：两行。语义标签（上） / Koodo标签（下）；每组 label 右侧有 | 分隔线
+    // 交互同 Obsidian 标签面板：点一次包含，再点排除，第三次清除
     const tagBar = bar.createDiv({ cls: 'koodo-notes-tagbar' });
     const tagRows = tagBar.createDiv({ cls: 'koodo-tag-rows' });
     const presetMap = this.presetMap();
 
     const g1 = tagRows.createDiv({ cls: 'koodo-tag-group koodo-tag-group-1' });
     g1.createSpan({ cls: 'koodo-tag-group-label', text: this.t('notes.tags1') });
-    for (const label of presetTagList(presetMap)) {
+    g1.createSpan({ cls: 'koodo-tag-sep', text: '|' });
+    for (const ent of presetEntries(presetMap)) {
       const chip = g1.createEl('button', {
-        cls: 'koodo-tag-chip is-semantic' + (this.semanticTags.has(label) ? ' is-active' : ''),
-        text: label,
-        attr: { type: 'button', 'data-tag': label },
+        cls: 'koodo-tag-chip is-semantic',
+        text: ent.label,
+        attr: { type: 'button', 'data-tag': ent.label, 'data-state': 'none' },
       });
+      chip.setAttr('style', `--koodo-note-color:${ent.color}`);
+      this.setChipState(chip, this.semanticStates.get(ent.label) || 'none');
       chip.addEventListener('click', () => {
-        const on = !this.semanticTags.has(label);
-        if (on) this.semanticTags.add(label);
-        else this.semanticTags.delete(label);
-        chip.toggleClass('is-active', on);
+        const next = this.cycleChipState(chip, this.semanticStates, ent.label);
+        void next;
         this.pageCount = 1;
         this.renderBody();
         this.updateClearBtn();
@@ -240,25 +247,31 @@ export class NotesPage {
 
     const g2 = tagRows.createDiv({ cls: 'koodo-tag-group koodo-tag-group-2' });
     g2.createSpan({ cls: 'koodo-tag-group-label', text: this.t('notes.tags2') });
+    g2.createSpan({ cls: 'koodo-tag-sep', text: '|' });
     const kTags = this.data ? this.data.koodoTags : [];
     for (const tag of kTags) {
       const chip = g2.createEl('button', {
-        cls: 'koodo-tag-chip is-koodo' + (this.koodoTags.has(tag) ? ' is-active' : ''),
+        cls: 'koodo-tag-chip is-koodo',
         text: tag,
-        attr: { type: 'button', 'data-tag': tag },
+        attr: { type: 'button', 'data-tag': tag, 'data-state': 'none' },
       });
+      this.setChipState(chip, this.koodoStates.get(tag) || 'none');
       chip.addEventListener('click', () => {
-        const on = !this.koodoTags.has(tag);
-        if (on) this.koodoTags.add(tag);
-        else this.koodoTags.delete(tag);
-        chip.toggleClass('is-active', on);
+        this.cycleChipState(chip, this.koodoStates, tag);
         this.pageCount = 1;
         this.renderBody();
         this.updateClearBtn();
       });
     }
 
-    const clear = tagBar.createEl('button', {
+    const actions = tagBar.createDiv({ cls: 'koodo-notes-tag-actions' });
+    const info = actions.createSpan({
+      cls: 'koodo-info',
+      attr: { title: this.t('notes.filterRules'), 'aria-label': this.t('notes.filterRules'), role: 'img' },
+    });
+    info.innerHTML = INFO_SVG;
+
+    const clear = actions.createEl('button', {
       cls: 'koodo-btn is-small koodo-notes-clear',
       text: this.t('notes.clear'),
       attr: { type: 'button' },
@@ -266,16 +279,35 @@ export class NotesPage {
     clear.addEventListener('click', () => {
       this.query = '';
       this.bookKey = '';
-      this.semanticTags.clear();
-      this.koodoTags.clear();
+      this.semanticStates.clear();
+      this.koodoStates.clear();
       this.pageCount = 1;
       this.renderAll();
     });
     this.updateClearBtn();
   }
 
+  private setChipState(chip: HTMLElement, state: TagState): void {
+    chip.setAttr('data-state', state);
+    chip.toggleClass('is-active', state === 'include');
+    chip.toggleClass('is-excluded', state === 'exclude');
+  }
+
+  private cycleChipState(
+    chip: HTMLElement,
+    map: Map<string, TagState>,
+    tag: string
+  ): TagState {
+    const cur = map.get(tag) || 'none';
+    const next: TagState = cur === 'none' ? 'include' : cur === 'include' ? 'exclude' : 'none';
+    if (next === 'none') map.delete(tag);
+    else map.set(tag, next);
+    this.setChipState(chip, next);
+    return next;
+  }
+
   private hasActiveFilters(): boolean {
-    return !!(this.query.trim() || this.bookKey || this.semanticTags.size || this.koodoTags.size);
+    return !!(this.query.trim() || this.bookKey || this.semanticStates.size || this.koodoStates.size);
   }
 
   private updateClearBtn(): void {
@@ -303,12 +335,25 @@ export class NotesPage {
       this.filtered = [];
       return;
     }
+    const split = (m: Map<string, TagState>) => {
+      const inc: string[] = [];
+      const exc: string[] = [];
+      for (const [tag, st] of m) {
+        if (st === 'include') inc.push(tag);
+        else if (st === 'exclude') exc.push(tag);
+      }
+      return { inc, exc };
+    };
+    const sem = split(this.semanticStates);
+    const koo = split(this.koodoStates);
     this.filtered = filterNotes(this.data.notes, {
       kind: this.kind,
       bookKey: this.bookKey,
       query: this.query,
-      semanticTags: Array.from(this.semanticTags),
-      koodoTags: Array.from(this.koodoTags),
+      semanticInclude: sem.inc,
+      semanticExclude: sem.exc,
+      koodoInclude: koo.inc,
+      koodoExclude: koo.exc,
       presetMap: this.presetMap(),
       order: this.order,
     });
@@ -365,6 +410,7 @@ export class NotesPage {
 
     const grid = scroll.createDiv({ cls: 'koodo-notes-grid' });
     this.gridEl = grid;
+    this.cols = [grid.createDiv({ cls: 'koodo-notes-col' }), grid.createDiv({ cls: 'koodo-notes-col' })];
     this.rendered = 0;
     this.renderNextPage();
     scroll.addEventListener('scroll', () => {
@@ -417,7 +463,9 @@ export class NotesPage {
     if (!grid || !scroll) return;
     const end = Math.min(this.filtered.length, this.pageCount * NOTES_PAGE_SIZE);
     for (let i = this.rendered; i < end; i++) {
-      grid.appendChild(this.buildCard(this.filtered[i]));
+      const card = this.buildCard(this.filtered[i]);
+      const col = this.cols.length ? this.cols[i % this.cols.length] : grid;
+      col.appendChild(card);
     }
     this.rendered = end;
     this.updateLoadMore(scroll);
@@ -448,10 +496,13 @@ export class NotesPage {
   }
 
   private buildCard(n: NoteItem): HTMLElement {
+    const presetMap = this.presetMap();
+    const sem = semanticTagOf(n, presetMap);
     const card = createDiv({
-      cls: 'koodo-note-card is-' + n.kind,
+      cls: 'koodo-note-card is-' + n.kind + (sem ? ' is-colored' : ''),
       attr: { 'data-key': n.key, 'data-book': n.bookKey },
     });
+    if (sem && n.color) card.setAttr('style', `--koodo-note-color:${n.color}`);
 
     card.createDiv({ cls: 'koodo-note-card-time', text: formatNoteTime(n.timestamp) });
 
@@ -463,8 +514,6 @@ export class NotesPage {
       card.createDiv({ cls: 'koodo-note-card-text', text: n.text });
     }
 
-    const presetMap = this.presetMap();
-    const sem = semanticTagOf(n, presetMap);
     if (sem || n.tags.length) {
       const badges = card.createDiv({ cls: 'koodo-note-badges' });
       if (sem) {

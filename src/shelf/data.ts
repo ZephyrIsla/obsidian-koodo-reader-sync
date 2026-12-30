@@ -15,9 +15,15 @@ export interface ShelfBook extends CatalogBook {
   author: string;
   format: string;
   progress: number;
+  /** 在 Koodo recentBooks（最近阅读）里的序号，0 = 最近；-1 = 不在列表里 */
+  recentRank: number;
   shelves: string[];
   notes: number;
   annotations: number;
+  /** 纯高亮条数（notes == ''） */
+  highlightCount: number;
+  /** 批注条数（notes 非空） */
+  noteCount: number;
   chapters: number;
   cover: string;
   imported: boolean;
@@ -74,9 +80,12 @@ export function normalizeCatalog(raw: any): ShelfCatalog {
     author: str(b?.author),
     format: str(b?.format).toLowerCase(),
     progress: num(b?.progress),
+    recentRank: Number.isFinite(Number(b?.recentRank)) ? Number(b?.recentRank) : -1,
     shelves: strList(b?.shelves),
     notes: num(b?.notes),
     annotations: num(b?.annotations),
+    highlightCount: num(b?.highlightCount),
+    noteCount: num(b?.noteCount),
     chapters: num(b?.chapters),
     cover: str(b?.cover),
     imported: !!b?.imported,
@@ -131,11 +140,14 @@ export function navCounts(cat: ShelfCatalog): ShelfNavCounts {
   const counts = new Map<string, number>();
   let highlights = 0;
   let notes = 0;
+  let bookCount = 0;
   for (const b of books) {
     // 书架只收有高亮 / 笔记的书（Koodo 里 0 标注的书不进这个插件）
     if (!annotated(b)) continue;
-    highlights += 1;
-    if (b.annotations > 0) notes += 1;
+    bookCount += 1;
+    // 导航数量徽章：我的高亮 = 高亮条数，我的笔记 = 批注条数（不是书的数量）
+    highlights += b.highlightCount || 0;
+    notes += b.noteCount || 0;
     for (const name of b.shelves || []) counts.set(name, (counts.get(name) || 0) + 1);
   }
   const shelves: ShelfNavCounts['shelves'] = [];
@@ -144,7 +156,7 @@ export function navCounts(cat: ShelfCatalog): ShelfNavCounts {
     if (count <= 0) continue;
     shelves.push({ name: s.name, count, total: Math.max(s.total || 0, count) });
   }
-  return { all: highlights, highlights, notes, shelves };
+  return { all: bookCount, highlights, notes, shelves };
 }
 
 /** 书在书架上的状态（决定状态标签与筛选归类） */
@@ -209,6 +221,15 @@ export function visibleBooks(books: ShelfBook[], opts: FilterOptions): ShelfBook
     if (sort === 'name') {
       const cmp = compareName(a.name, b.name);
       return order === 'asc' ? cmp : -cmp;
+    }
+    if (sort === 'recent') {
+      const ar = Number.isFinite(a.recentRank) ? a.recentRank : -1;
+      const br = Number.isFinite(b.recentRank) ? b.recentRank : -1;
+      if (ar < 0 && br < 0) return compareName(a.name, b.name);
+      if (ar < 0) return 1;
+      if (br < 0) return -1;
+      const cmp = ar - br; // rank 0 = 最近阅读
+      return order === 'asc' ? -cmp : cmp;
     }
     const dp = (a.progress || 0) - (b.progress || 0);
     if (Math.abs(dp) > 1e-9) return order === 'asc' ? dp : -dp;

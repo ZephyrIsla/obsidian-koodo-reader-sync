@@ -53,7 +53,9 @@ DEFAULT_CONFIG = {
     # ---------------- 层级
     "use_toc": True,           # True=按 epub 标题层级；False=按 Koodo 的 chapter 分组
     "depth": 1,                # 默认拆到第几级标题：1=一章一文件，2=小节也单独成文件
-    "create_empty": False,     # True=没有任何高亮/批注的章节也生成文件（只有 frontmatter）
+    "create_empty": False,     # 旧版总开关（兼容）；新配置请用下面两个细分开关
+    "create_empty_connector": False,  # 无内容但有子节点的父章节：是否也生成（只含 frontmatter 的连接文件）
+    "create_empty_leaf": False,       # 无子节点且无内容的空章节：是否也生成空文件
 
     # ---------------- 文件名与文件夹
     # 占位符：{num} 章节号 / {chapter} 标题（已去掉「第X章」）/ {title} 原始标题
@@ -72,6 +74,8 @@ DEFAULT_CONFIG = {
         "date: {date}",
     ],
     "date_fmt": "%Y-%m-%d",
+    # 笔记模板：默认会自动释放到 <vault>/Koodo Reader Sync/template.md；可改这个路径或直接改模板文件
+    "template_path": "",
 
     # 顶层章的 up 指到哪个文件夹里的「书名」页（留空 = 只写书名，不带路径）
     "up_dir": "Learning/B.Books Details",
@@ -91,7 +95,7 @@ DEFAULT_CONFIG = {
             "#FEF3CD": "Reasoning",       # 黄：怎么推出来的 / 凭什么这么说
             "#CDE9FA": "Concept",         # 蓝：值得记住的概念
             "#CEFACD": "Example",         # 绿：举例
-            "#F3C9C9": "Claim",           # 粉：主张 / 观点
+            "#F3C9C9": "Claim",           # 红：主张 / 观点
         },
         "color": {                        # 旧书：只按颜色，不冒充语义
             # 用斜杠是故意的：Obsidian 里 #c/yellow 是嵌套标签，
@@ -99,7 +103,7 @@ DEFAULT_CONFIG = {
             "#FEF3CD": "c/yellow",
             "#CDE9FA": "c/blue",
             "#CEFACD": "c/green",
-            "#F3C9C9": "c/pink",
+            "#F3C9C9": "c/red",
         },
     },
     # 每本书单独指定用哪套（书名 → 预设名），菜单里改，也可手写
@@ -124,6 +128,19 @@ DEFAULT_CONFIG = {
     "para_gap": 1,                # 段落之间空几行
     "locked_key": "koodo_locked", # frontmatter 里写 xxx: true 就跳过这一章
 }
+
+DEFAULT_TEMPLATE = """---
+up:
+  - "[[{parent}]]"
+jump: "{jumplink}"
+highlights: {count}
+date: {date}
+---
+{content}
+"""
+
+TEMPLATE_DIR_NAME = "Koodo Reader Sync"
+
 
 TOL = 6
 BAD_FS = re.compile(r'[\\/:*?"<>|\r\n\t]')
@@ -1198,6 +1215,102 @@ def render_frontmatter(cfg, ctx):
     return "---\n" + "\n".join(out) + "\n---\n"
 
 
+def template_path(cfg):
+    """模板文件路径：默认 <vault>/Koodo Reader Sync/template.md。"""
+    raw = (cfg.get("template_path") or "").strip()
+    vault = cfg.get("vault") or ""
+    if raw:
+        if os.path.isabs(raw) or re.match(r"^[A-Za-z]:", raw):
+            return os.path.normpath(raw)
+        return os.path.join(vault, *[p for p in raw.replace("\\", "/").split("/") if p])
+    if not vault:
+        return ""
+    return os.path.join(vault, TEMPLATE_DIR_NAME, "template.md")
+
+
+def ensure_template(cfg):
+    """模板不存在时自动释放默认模板（不覆盖用户已改的文件）。返回路径。"""
+    p = template_path(cfg)
+    if not p:
+        return ""
+    if not os.path.exists(p):
+        os.makedirs(os.path.dirname(os.path.abspath(p)), exist_ok=True)
+        tmp = p + ".tmp"
+        with open(tmp, "w", encoding="utf-8", newline="\n") as f:
+            f.write(DEFAULT_TEMPLATE)
+        os.replace(tmp, p)
+    return p
+
+
+def _template_read(cfg):
+    p = template_path(cfg)
+    if p and os.path.exists(p):
+        try:
+            with open(p, encoding="utf-8") as f:
+                return f.read().replace("\r\n", "\n")
+        except Exception:
+            pass
+    return ""
+
+
+def render_document(cfg, ctx, blocks):
+    """按模板文件生成整篇笔记（frontmatter + 正文占位符 {content}）。
+
+    模板结构：可选 YAML frontmatter（--- ... ---），后面是 Markdown 正文；
+    正文里的 {content} 会被替换成生成的高亮/批注块；没写 {content} 时把内容追加在末尾。
+    找不到模板文件时退回旧版 frontmatter 配置 + 正文。
+    """
+    tpl = _template_read(cfg)
+    blocks_str = "\n\n".join(blocks) if blocks else ""
+    if not tpl:
+        fm = render_frontmatter(cfg, ctx)
+        content = (fm.rstrip("\n") + "\n") if fm else ""
+        if blocks_str:
+            content += blocks_str + "\n"
+        return content
+
+    fm_lines = None
+    body_tpl = tpl
+    if tpl.startswith("---\n"):
+        lines = tpl.split("\n")
+        close = None
+        for i in range(1, len(lines)):
+            if lines[i].strip() == "---":
+                close = i
+                break
+        if close is not None:
+            fm_lines = lines[1:close]
+            body_tpl = "\n".join(lines[close + 1:])
+            # 保留原来的换行结构：模板在结束 --- 后如果直接换行，body_tpl 就是空串/正常内容
+            if body_tpl.startswith("\n"):
+                pass
+    out_fm = ""
+    if fm_lines is not None:
+        out = []
+        for ln in fm_lines:
+            if "{jumplink}" in ln and not ctx.get("jumplink"):
+                continue
+            if "{highlight_key}" in ln and not ctx.get("highlight_key"):
+                continue
+            out.append(fill(ln, ctx))
+        if out:
+            out_fm = "---\n" + "\n".join(out) + "\n---"
+    # 正文也支持占位符；保护 {content} 不被 fill 提前消耗
+    sentinel = "\x00KOODO_CONTENT\x00"
+    body_tpl2 = body_tpl.replace("{content}", sentinel)
+    body = fill(body_tpl2, ctx).replace(sentinel, blocks_str)
+    if sentinel not in body_tpl2 and not "{content}" in body_tpl:
+        if blocks_str:
+            body = (body.rstrip("\n") + "\n\n" + blocks_str) if body.strip() else blocks_str
+    if out_fm:
+        content = out_fm + "\n" + body
+    else:
+        content = body
+    if content and not content.endswith("\n"):
+        content += "\n"
+    return content
+
+
 def write_file(path, content, dry=False, force=False, locked_key="koodo_locked"):
     if os.path.exists(path):
         try:
@@ -1314,22 +1427,36 @@ def iter_subtree(n):
         yield from iter_subtree(c)
 
 
-def chapter_date(node):
-    """该文件所在顶层章（Koodo 的 h1）里最新的一条标注日期"""
+def chapter_dates(node):
+    """该文件所在顶层章（Koodo 的 h1）里所有标注日期 → (最新, 最早)"""
     root = node
     while root.parent is not None:
         root = root.parent
     ds = [r["date"] for r in iter_subtree(root) if r.get("date")]
-    return max(ds) if ds else ""
+    if not ds:
+        return "", ""
+    return max(ds), min(ds)
 
 
-def first_note_key(node):
-    """该文件范围里、阅读顺序最靠前的那条标注的 key（用来跳回那一章）"""
+def chapter_date(node):
+    """该文件所在顶层章里最新的一条标注日期（兼容旧调用）"""
+    return chapter_dates(node)[0]
+
+
+def first_highlight_key(node):
+    """该文件范围里、阅读顺序最靠前的那条高亮/标注的 key（用来跳回那一章）"""
     rs = [r for r in iter_subtree(node) if r.get("key")]
     if not rs:
         return ""
-    rs.sort(key=lambda r: (r["chapterIndex"], r["start"]))
+    # 过滤掉只有备注没有划线文本的独立批注（如果存在），优先真正的高亮记录
+    with_text = [r for r in rs if (r.get("text") or "").strip()]
+    rs = with_text or rs
+    rs.sort(key=lambda r: (r.get("chapterIndex") or 0, r.get("start") or 0, r.get("key") or ""))
     return rs[0]["key"]
+
+
+def first_note_key(node):
+    return first_highlight_key(node)
 
 
 def _depth_of(n):
@@ -1614,16 +1741,58 @@ def menu(cfg, cfg_path, args):
 
 # ---------------------------------------------------------------- 生成
 
-def plan_nodes(roots, want, depth, create_empty=False):
+def empty_flags(cfg):
+    """两细分开关；旧配置只写了 create_empty 时同时控制两者（向后兼容）。"""
+    if "create_empty_connector" in cfg or "create_empty_leaf" in cfg:
+        return bool(cfg.get("create_empty_connector")), bool(cfg.get("create_empty_leaf"))
+    ce = bool(cfg.get("create_empty"))
+    return ce, ce
+
+
+def _filter_empty_picked(picked, flat, empty_connector, empty_leaf):
+    """按两个开关过滤“最终文件内容为空”的节点。
+
+    空 = 自己没内容，且子树里有内容的节点都已经被单独成文件（所以它的文件只会是空壳）。
+      - 有子节点 → 连接节点，由 empty_connector 控制
+      - 无子节点 → 叶子空节点，由 empty_leaf 控制
+    """
+    picked_ids = {id(n) for n in picked}
+
+    def empty_output(n):
+        if n.recs:
+            return False
+        for c in n.children:
+            if c.has_recs and id(c) not in picked_ids:
+                return False
+        return True
+
+    keep = set()
+    for n in picked:
+        if not empty_output(n):
+            keep.add(id(n))
+        elif n.children:
+            if empty_connector:
+                keep.add(id(n))
+        else:
+            if empty_leaf:
+                keep.add(id(n))
+    return [n for n in flat if id(n) in keep]
+
+
+def plan_nodes(roots, want, depth, create_empty=False, create_empty_connector=None, create_empty_leaf=None):
     """决定哪些节点单独成文件。want=None 时按 depth 自动选。
 
-    create_empty=False（默认）：没有任何高亮/批注的章节不生成文件；
-    create_empty=True：按 depth 选中的空章节也生成（只含 frontmatter）。
+    空文件规则：
+      create_empty_connector：无内容但有子节点的连接节点是否生成；
+      create_empty_leaf：无子节点且无内容的空叶子是否生成；
+      两者都不传时沿用旧参数 create_empty（同时控制两者）。
     """
+    if create_empty_connector is None and create_empty_leaf is None:
+        create_empty_connector = create_empty_leaf = bool(create_empty)
+    ec, el = bool(create_empty_connector), bool(create_empty_leaf)
     flat = index_nodes(roots)
     if want:
-        sel = [n for n in flat if n.idx in want and (create_empty or n.has_recs)]
-        # 选中节点的祖先也要生成（只保留自有内容）
+        sel = [n for n in flat if n.idx in want]
         extra = {}
         for n in sel:
             p = n.parent
@@ -1631,21 +1800,28 @@ def plan_nodes(roots, want, depth, create_empty=False):
                 extra[id(p)] = p
                 p = p.parent
         picked = [n for n in flat if n in sel or id(n) in extra]
-        return picked
+        return _filter_empty_picked(picked, flat, ec, el)
     out = []
 
     def walk(n):
-        if n.level <= depth and (n.has_recs or create_empty):
-            out.append(n)
+        if n.level <= depth:
+            if n.has_recs:
+                out.append(n)
+            elif n.children:
+                if ec:
+                    out.append(n)
+            elif el:
+                out.append(n)
         for c in n.children:
             walk(c)
 
     for r in roots:
         walk(r)
-    return out
+    return _filter_empty_picked(out, flat, ec, el)
 
 
 def run(books, names, cfg, chosen, want_map=None, dry=False, force=False):
+    ensure_template(cfg)
     st = sync_css(cfg)
     if st in ("created", "updated"):
         print(f"[i] CSS 片段已同步（{st}）：{css_path(cfg)}")
@@ -1675,7 +1851,8 @@ def run(books, names, cfg, chosen, want_map=None, dry=False, force=False):
 
         used = set() if bfolder else used_global
         want = (want_map or {}).get(bk)
-        picked = plan_nodes(roots, want, int(cfg.get("depth") or 1), bool(cfg.get("create_empty")))
+        ec, el = empty_flags(cfg)
+        picked = plan_nodes(roots, want, int(cfg.get("depth") or 1), create_empty_connector=ec, create_empty_leaf=el)
         if want and not picked:
             print("  ! 勾选的行号在这本书里没有，改用默认拆分")
         if want and picked:
@@ -1718,28 +1895,31 @@ def run(books, names, cfg, chosen, want_map=None, dry=False, force=False):
                 updir = (cfg.get("up_dir") or "").strip().strip("/\\")
                 parent = f"{updir}/{book_name}" if updir else book_name
             ups.add(parent)
+            latest_date, earliest_date = chapter_dates(n)
+            nk = first_highlight_key(n)
             ctx = {
                 "count": count,
                 "book": book_name.replace('"', "'"),
                 "bookKey": bk,
                 "booklink": booklink.replace('"', "'"),
-                "noteKey": first_note_key(n),
-                "jumplink": fill(cfg.get("jump_link") or "", {"noteKey": first_note_key(n)}),
+                "noteKey": nk,
+                "highlightKey": nk,
+                "highlight_key": nk,
+                "jumplink": fill(cfg.get("jump_link") or "", {"noteKey": nk, "highlightKey": nk}),
                 "parent": (parent or book_name).replace('"', "'"),
                 "chapter": (n.rest or "").replace('"', "'"),
                 "title": (n.title or "").replace('"', "'"),
                 "num": n.num if n.num is not None else "",
                 "level": n.level,
                 "index": n.idx,
-                "date": (chapter_date(n) or today),
+                "date": latest_date or today,
+                "date_latest": latest_date or today,
+                "date_earliest": earliest_date or today,
                 "today": today,
                 "tags": ", ".join(tags),
                 "file": n.file[:-3],
             }
-            fm = render_frontmatter(cfg, ctx)
-            content = (fm.rstrip("\n") + "\n") if fm else ""
-            if blocks:
-                content += "\n\n".join(blocks) + "\n"
+            content = render_document(cfg, ctx, blocks)
             status = write_file(os.path.join(target, n.file), content,
                                 dry=dry, force=force, locked_key=cfg["locked_key"])
             stats[status] += 1

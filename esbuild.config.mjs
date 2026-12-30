@@ -16,7 +16,11 @@ const prod = process.argv[2] === 'production';
 const pyEmbedPlugin = {
   name: 'py-embed',
   setup(build) {
-    build.onResolve({ filter: /^virtual:python:/ }, (args) => {
+    build.onResolve({ filter: /^virtual:(python|template):/ }, (args) => {
+      if (args.path.startsWith('virtual:template:')) {
+        const name = args.path.slice('virtual:template:'.length);
+        return { path: path.join(root, 'templates', name), namespace: 'py-embed' };
+      }
       const name = args.path.slice('virtual:python:'.length);
       const inRepo = path.join(root, 'python', name);
       return {

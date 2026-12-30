@@ -27,15 +27,29 @@ export interface NotesData {
   koodoTags: string[];
 }
 
+export type TagState = 'none' | 'include' | 'exclude';
+
 export interface NotesFilter {
   kind: NoteKind;
   bookKey: string;
   query: string;
-  semanticTags: string[];
-  koodoTags: string[];
+  /** 语义标签（标签预设）里被选为“包含 / 排除”的标签名 */
+  semanticInclude: string[];
+  semanticExclude: string[];
+  /** Koodo 标签里被选为“包含 / 排除”的标签名 */
+  koodoInclude: string[];
+  koodoExclude: string[];
   /** 当前标签预设：高亮颜色 hex（大写）→ 标签名 */
   presetMap: Record<string, string>;
   order: NoteSortOrder;
+}
+
+/** Koodo 背景高亮四色：红、黄、绿、蓝（顺序用于语义标签展示与卡片） */
+export const KOODO_BG_COLORS = ['#F3C9C9', '#FEF3CD', '#CEFACD', '#CDE9FA'];
+
+export interface PresetEntry {
+  color: string;
+  label: string;
 }
 
 export interface NoteBookEntry {
@@ -121,13 +135,39 @@ export function normalizeNotesResponse(raw: any): NotesData {
   return { notes, koodoTags };
 }
 
-/** 当前标签预设里会用到的全部语义标签（按预设表顺序，去重） */
-export function presetTagList(presetMap: Record<string, string>): string[] {
-  const out: string[] = [];
-  for (const label of Object.values(presetMap || {})) {
-    if (typeof label === 'string' && label && !out.includes(label)) out.push(label);
+/**
+ * 当前标签预设的颜色 → 标签名，按红 / 黄 / 绿 / 蓝顺序排列（用户自定义的其它颜色补在后面）。
+ * 标签名完全来自用户设置，不写死。
+ */
+export function presetEntries(presetMap: Record<string, string>): PresetEntry[] {
+  const map: Record<string, string> = {};
+  for (const [k, v] of Object.entries(presetMap || {})) {
+    const label = typeof v === 'string' ? v.trim() : '';
+    if (label) map[String(k).toUpperCase()] = label;
+  }
+  const out: PresetEntry[] = [];
+  const seenColor = new Set<string>();
+  const seenLabel = new Set<string>();
+  for (const c of KOODO_BG_COLORS) {
+    const label = map[c];
+    if (label && !seenLabel.has(label)) {
+      out.push({ color: c, label });
+      seenColor.add(c);
+      seenLabel.add(label);
+    }
+  }
+  for (const [c, label] of Object.entries(map)) {
+    if (seenColor.has(c) || seenLabel.has(label)) continue;
+    out.push({ color: c, label });
+    seenColor.add(c);
+    seenLabel.add(label);
   }
   return out;
+}
+
+/** 当前标签预设里会用到的全部语义标签（红黄绿蓝顺序，去重） */
+export function presetTagList(presetMap: Record<string, string>): string[] {
+  return presetEntries(presetMap).map((e) => e.label);
 }
 
 export function semanticTagOf(note: NoteItem, presetMap: Record<string, string>): string {
@@ -178,8 +218,9 @@ export function bookFilterList(
  *  - kind：我的高亮（无批注的高亮） / 我的笔记（写了批注）
  *  - bookKey：按图书筛选（空 = 全部）
  *  - query：搜索高亮正文、批注、书名、章节、标签
- *  - 标签组内是 OR（任选一个命中即可）；标签1 与 标签2 之间是 AND（两组都选了就要同时满足）
- *    这样语义标签（每条的语义标签只有一个）多选才有意义，同时保留两组组合筛选
+ *  - 标签筛选是 Obsidian 标签面板式三态：点一次包含，再点排除，再点清除。
+ *    * 同一组内多个“包含” → 满足任一即可（OR）；任何一个“排除”命中都会过滤掉（排除优先）
+ *    * 语义标签组 与 Koodo 标签组 同时生效（AND）
  *  - order：按时间倒序（默认，跟 Koodo 一致）/ 正序
  */
 export function filterNotes(notes: NoteItem[], f: NotesFilter): NoteItem[] {
@@ -188,15 +229,19 @@ export function filterNotes(notes: NoteItem[], f: NotesFilter): NoteItem[] {
     .toLowerCase()
     .split(/\s+/)
     .filter(Boolean);
-  const semSel = new Set((f.semanticTags || []).filter(Boolean));
-  const kooSel = new Set((f.koodoTags || []).filter(Boolean));
+  const semInc = new Set((f.semanticInclude || []).filter(Boolean));
+  const semExc = new Set((f.semanticExclude || []).filter(Boolean));
+  const kooInc = new Set((f.koodoInclude || []).filter(Boolean));
+  const kooExc = new Set((f.koodoExclude || []).filter(Boolean));
   const out: NoteItem[] = [];
   for (const n of notes) {
     if (n.kind !== f.kind) continue;
     if (f.bookKey && n.bookKey !== f.bookKey) continue;
     const sem = semanticTagOf(n, f.presetMap);
-    if (semSel.size && !semSel.has(sem)) continue;
-    if (kooSel.size && !n.tags.some((t) => kooSel.has(t))) continue;
+    if (semExc.size && semExc.has(sem)) continue;
+    if (semInc.size && !semInc.has(sem)) continue;
+    if (kooExc.size && n.tags.some((t) => kooExc.has(t))) continue;
+    if (kooInc.size && !n.tags.some((t) => kooInc.has(t))) continue;
     if (tokens.length) {
       const hay = `${n.bookName}\n${n.chapter}\n${n.text}\n${n.notes}\n${n.tags.join(' ')}\n${sem}`.toLowerCase();
       if (!tokens.every((tk) => hay.includes(tk))) continue;

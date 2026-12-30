@@ -19,6 +19,7 @@ import {
 } from '../shelf/data';
 import type { NoteKind } from '../notes/data';
 import { NotesPage } from './notes-page';
+import { BookDetailPage } from './book-detail-page';
 
 export const VIEW_TYPE_SHELF = 'koodo-shelf';
 
@@ -28,7 +29,7 @@ interface ShelfUiState {
   status: StatusFilter;
 }
 
-const SORT_KEYS: SortKey[] = ['progress', 'name'];
+const SORT_KEYS: SortKey[] = ['recent', 'progress', 'name'];
 const STATUS_KEYS: StatusFilter[] = ['all', 'new', 'synced', 'dirty', 'edited'];
 const VIEW_MODES: ShelfViewMode[] = ['cover', 'card', 'list'];
 
@@ -61,6 +62,8 @@ export class ShelfView extends ItemView {
   private contentWrap: HTMLElement | null = null;
 
   private notesPage: NotesPage;
+  private detailPage: BookDetailPage;
+  private detailKey: string | null = null;
   private catalog: ShelfCatalog | null = null;
   private loading = false;
   private error = '';
@@ -81,6 +84,17 @@ export class ShelfView extends ItemView {
       plugin,
       getCatalog: () => this.catalog,
       onOpenSettings: () => this.openSettings(),
+    });
+    this.detailPage = new BookDetailPage({
+      plugin,
+      onBack: () => this.closeBookDetail(),
+      onChanged: () => {
+        void this.reloadCatalog();
+      },
+      getCoverUrl: (key: string) => {
+        const b = this.catalog?.books.find((x) => x.key === key);
+        return b ? this.coverCache.get(b.key, b.cover).url : '';
+      },
     });
   }
 
@@ -117,6 +131,8 @@ export class ShelfView extends ItemView {
       this.unsub = null;
     }
     this.notesPage.hide();
+    this.detailPage.hide();
+    this.detailKey = null;
     this.coverCache.dispose();
     this.cardEls.clear();
     this.root = null;
@@ -150,7 +166,19 @@ export class ShelfView extends ItemView {
   }
 
   private sortKey(): SortKey {
-    return this.plugin.settings.shelfSort === 'name' ? 'name' : 'progress';
+    const v = this.plugin.settings.shelfSort;
+    return v === 'name' ? 'name' : v === 'recent' ? 'recent' : 'progress';
+  }
+
+  private openBookDetail(book: ShelfBook): void {
+    this.detailKey = book.key;
+    this.selected.clear();
+    this.renderMode();
+  }
+
+  private closeBookDetail(): void {
+    this.detailKey = null;
+    this.renderMode();
   }
 
   private sortOrder(): SortOrder {
@@ -168,13 +196,31 @@ export class ShelfView extends ItemView {
   private renderMode(): void {
     const kind = this.notesKind();
     if (kind && this.toolbarEl && this.contentWrap) {
+      if (this.detailKey) {
+        this.detailKey = null;
+        this.detailPage.hide();
+      }
       this.batchEl?.addClass('is-hidden');
       this.notesPage.show(kind, this.toolbarEl, this.contentWrap);
       return;
     }
+    if (this.detailKey && this.toolbarEl && this.contentWrap) {
+      const book = this.catalog?.books.find((b) => b.key === this.detailKey);
+      if (book) {
+        this.notesPage.hide();
+        this.batchEl?.addClass('is-hidden');
+        this.toolbarEl.removeClass('koodo-notes-toolbar-bar');
+        this.contentWrap.removeClass('koodo-notes-mode');
+        this.detailPage.show(this.toolbarEl, this.contentWrap, book);
+        return;
+      }
+      this.detailKey = null;
+    }
     this.notesPage.hide();
+    this.detailPage.hide();
     this.toolbarEl?.removeClass('koodo-notes-toolbar-bar');
     this.contentWrap?.removeClass('koodo-notes-mode');
+    this.contentWrap?.removeClass('koodo-detail-mode');
     this.buildToolbar();
     this.renderBatch();
     this.renderContent();
@@ -216,12 +262,14 @@ export class ShelfView extends ItemView {
       attr: { 'aria-label': this.t('shelf.sort.progress') },
     });
     for (const s of SORT_KEYS) {
-      const opt = sortSel.createEl('option', { text: this.t(s === 'name' ? 'shelf.sort.name' : 'shelf.sort.progress') });
+      const key = s === 'name' ? 'shelf.sort.name' : s === 'recent' ? 'shelf.sort.recent' : 'shelf.sort.progress';
+      const opt = sortSel.createEl('option', { text: this.t(key) });
       opt.value = s;
     }
     sortSel.value = this.sortKey();
     sortSel.addEventListener('change', () => {
-      this.plugin.settings.shelfSort = sortSel.value === 'name' ? 'name' : 'progress';
+      const v = sortSel.value;
+      this.plugin.settings.shelfSort = v === 'name' ? 'name' : v === 'recent' ? 'recent' : 'progress';
       void this.saveShelfSettings();
       this.renderContent();
     });
@@ -377,6 +425,7 @@ export class ShelfView extends ItemView {
 
   private setNav(nav: ShelfNav): void {
     this.ui.nav = nav;
+    this.detailKey = null;
     this.selected.clear();
     this.renderSidebar();
     this.renderMode();
@@ -515,6 +564,8 @@ export class ShelfView extends ItemView {
       this.renderSidebar();
       if (this.notesKind()) {
         this.notesPage.refreshCatalog();
+      } else if (this.detailKey) {
+        this.detailPage.refreshBusy();
       } else {
         this.updateToolbarState();
         this.renderContent();
@@ -533,7 +584,9 @@ export class ShelfView extends ItemView {
     if (reason === 'start') {
       this.busy = true;
       this.root.addClass('is-busy');
-      if (!this.notesKind()) {
+      if (this.detailKey) {
+        this.detailPage.refreshBusy();
+      } else if (!this.notesKind()) {
         this.updateToolbarState();
         this.renderBatch();
       }
@@ -542,7 +595,9 @@ export class ShelfView extends ItemView {
     if (reason === 'end') {
       this.busy = this.plugin.isBusy();
       this.root.toggleClass('is-busy', this.busy);
-      if (!this.notesKind()) {
+      if (this.detailKey) {
+        this.detailPage.refreshBusy();
+      } else if (!this.notesKind()) {
         this.updateToolbarState();
         this.renderBatch();
       }
@@ -553,6 +608,8 @@ export class ShelfView extends ItemView {
     this.renderSidebar();
     if (this.notesKind()) {
       this.notesPage.renderAll();
+    } else if (this.detailKey) {
+      this.detailPage.renderAll();
     } else {
       this.buildToolbar();
       this.renderContent();
@@ -741,8 +798,9 @@ export class ShelfView extends ItemView {
     return out;
   }
 
+  /** 卡片点击 → 插件内单书详情页（目录树 / 颗粒度 / 预览）；外部 Detail 页在菜单里 */
   private openDetail(book: ShelfBook): void {
-    void this.plugin.openDetailForBook(book);
+    this.openBookDetail(book);
   }
 
   // ------------------------------------------------------------ 封面视图

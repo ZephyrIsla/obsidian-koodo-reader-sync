@@ -230,11 +230,21 @@ export class KoodoSyncSettingTab extends PluginSettingTab {
     new Setting(containerEl).setName(t('settings.sync.heading')).setHeading();
 
     new Setting(containerEl)
-      .setName(t('settings.createEmpty.name'))
-      .setDesc(t('settings.createEmpty.desc'))
+      .setName(t('settings.createEmptyConnector.name'))
+      .setDesc(t('settings.createEmptyConnector.desc'))
       .addToggle((tg) => {
-        tg.setValue(s.createEmpty).onChange(async (v) => {
-          s.createEmpty = v;
+        tg.setValue(s.createEmptyConnector).onChange(async (v) => {
+          s.createEmptyConnector = v;
+          await plugin.saveSettings();
+        });
+      });
+
+    new Setting(containerEl)
+      .setName(t('settings.createEmptyLeaf.name'))
+      .setDesc(t('settings.createEmptyLeaf.desc'))
+      .addToggle((tg) => {
+        tg.setValue(s.createEmptyLeaf).onChange(async (v) => {
+          s.createEmptyLeaf = v;
           await plugin.saveSettings();
         });
       });

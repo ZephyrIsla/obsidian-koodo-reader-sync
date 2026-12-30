@@ -16,12 +16,12 @@ export const DEFAULT_TAG_PRESETS: TagPresets = {
     '#FEF3CD': 'c/yellow',
     '#CDE9FA': 'c/blue',
     '#CEFACD': 'c/green',
-    '#F3C9C9': 'c/pink',
+    '#F3C9C9': 'c/red',
   },
 };
 
 export type ShelfViewMode = 'cover' | 'card' | 'list';
-export type ShelfSortKey = 'progress' | 'name';
+export type ShelfSortKey = 'progress' | 'recent' | 'name';
 export type ShelfSortOrder = 'asc' | 'desc';
 
 export interface KoodoSyncSettings {
@@ -34,8 +34,10 @@ export interface KoodoSyncSettings {
   outDir: string;
   /** 默认拆到第几级标题 */
   depth: number;
-  /** 无高亮/批注的章节是否也建（只有 frontmatter 的）空文件 */
-  createEmpty: boolean;
+  /** 无内容但有子节点的连接章节：是否也建（只有 frontmatter 的）空文件 */
+  createEmptyConnector: boolean;
+  /** 无子节点且无内容的空章节：是否也建空文件 */
+  createEmptyLeaf: boolean;
   tagPreset: string;
   tagPresets: TagPresets;
   autoSync: boolean;
@@ -59,7 +61,8 @@ export const DEFAULT_SETTINGS: KoodoSyncSettings = {
   koodoDir: '',
   outDir: 'Learning/A.Books Contect&Notes',
   depth: 1,
-  createEmpty: false,
+  createEmptyConnector: false,
+  createEmptyLeaf: false,
   tagPreset: 'semantic',
   tagPresets: DEFAULT_TAG_PRESETS,
   autoSync: false,
@@ -132,14 +135,15 @@ export function normalizeSettings(raw: any): KoodoSyncSettings {
     koodoDir: normalizeKoodoDir(typeof r.koodoDir === 'string' ? r.koodoDir : ''),
     outDir: typeof r.outDir === 'string' && r.outDir.trim() ? r.outDir.trim() : DEFAULT_SETTINGS.outDir,
     depth,
-    createEmpty: !!r.createEmpty,
+    createEmptyConnector: r.createEmptyConnector !== undefined ? !!r.createEmptyConnector : !!r.createEmpty,
+    createEmptyLeaf: r.createEmptyLeaf !== undefined ? !!r.createEmptyLeaf : !!r.createEmpty,
     tagPreset: preset,
     tagPresets: presets,
     autoSync: !!r.autoSync,
     syncIntervalValue: interval,
     syncIntervalUnit: r.syncIntervalUnit === 'h' ? 'h' : 'min',
     shelfView: r.shelfView === 'card' || r.shelfView === 'list' || r.shelfView === 'cover' ? r.shelfView : 'cover',
-    shelfSort: r.shelfSort === 'name' ? 'name' : 'progress',
+    shelfSort: r.shelfSort === 'name' ? 'name' : r.shelfSort === 'recent' ? 'recent' : 'progress',
     shelfSortOrder: r.shelfSortOrder === 'asc' ? 'asc' : 'desc',
     lastSyncAt: typeof r.lastSyncAt === 'string' ? r.lastSyncAt.trim() : '',
     indexPage: typeof r.indexPage === 'string' ? r.indexPage.trim() : '',

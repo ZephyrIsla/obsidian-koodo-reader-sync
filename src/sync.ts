@@ -49,9 +49,43 @@ export interface JobReport {
   state_error?: string;
 }
 
+export interface BookPlan {
+  mode: 'default' | 'depth' | 'selected';
+  depth?: number;
+  selected?: string[];
+}
+
+export interface TocNode {
+  path: string;
+  idx: number;
+  level: number;
+  title: string;
+  num: string;
+  rest: string;
+  direct: number;
+  total: number;
+  highlights: number;
+  notes: number;
+  hasRecs: boolean;
+  children: TocNode[];
+}
+
+export interface TocResponse {
+  ok: boolean;
+  bookKey: string;
+  name: string;
+  mode: string;
+  count: number;
+  defaultDepth: number;
+  plan?: BookPlan;
+  tree: TocNode[];
+}
+
 export interface SyncBookRef {
   key: string;
   name: string;
+  /** 不传 = 桥接脚本沿用 state 里这本书已保存的颗粒度计划（没有就用默认） */
+  plan?: BookPlan;
 }
 
 export interface SyncJobInput {
@@ -86,12 +120,15 @@ export function buildJob(input: SyncJobInput): Record<string, any> {
     clean_obsolete: input.cleanObsolete !== false,
     overwrite_edited: !!input.overwriteEdited,
     force: !!input.force,
-    books: input.books.map((b) => ({
-      key: b.key,
-      name: b.name,
-      target: bookTargetRel(input.outDir, b.name),
-      plan: { mode: 'default' },
-    })),
+    books: input.books.map((b) => {
+      const ent: Record<string, any> = {
+        key: b.key,
+        name: b.name,
+        target: bookTargetRel(input.outDir, b.name),
+      };
+      if (b.plan) ent.plan = b.plan;
+      return ent;
+    }),
   };
 }
 
@@ -102,4 +139,29 @@ export function collectErrors(report: JobReport): string[] {
     for (const e of b.errors || []) out.push(`${b.name}: ${e}`);
   }
   return out;
+}
+
+/** 把前端 / state 里的颗粒度计划收敛成 bridge 认得的格式 */
+export function normalizePlan(plan: any): BookPlan {
+  const p = plan && typeof plan === 'object' ? plan : {};
+  const mode = p.mode === 'selected' ? 'selected' : p.mode === 'depth' ? 'depth' : 'default';
+  if (mode === 'selected') {
+    const seen = new Set<string>();
+    const selected: string[] = [];
+    for (const x of Array.isArray(p.selected) ? p.selected : []) {
+      const s = String(x || '');
+      if (s && !seen.has(s)) {
+        seen.add(s);
+        selected.push(s);
+      }
+    }
+    return { mode: 'selected', selected };
+  }
+  if (mode === 'depth') {
+    let d = Number(p.depth);
+    if (!Number.isFinite(d)) d = 1;
+    d = Math.max(1, Math.min(6, Math.round(d)));
+    return { mode: 'depth', depth: d };
+  }
+  return { mode: 'default' };
 }

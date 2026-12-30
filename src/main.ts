@@ -6,9 +6,10 @@ import { BridgeError, KoodoBridge } from './bridge';
 import { resolveLocale, translate, type Locale, type MessageKey } from './i18n';
 import { KoodoSyncSettings, normalizeSettings, safeName } from './settings-data';
 import { KoodoSyncSettingTab } from './settings-tab';
+import { ensureTemplate } from './template';
 import { formatLocalTime, normalizeCatalog, parseUpTarget, type ShelfCatalog } from './shelf/data';
 import { normalizeNotesResponse, type NotesData } from './notes/data';
-import { buildJob, collectErrors, type JobReport, type SyncBookRef } from './sync';
+import { buildJob, collectErrors, normalizePlan, type BookPlan, type JobReport, type SyncBookRef, type TocResponse } from './sync';
 import { ShelfView, VIEW_TYPE_SHELF } from './views/shelf-view';
 
 export interface TestResult {
@@ -56,6 +57,9 @@ export default class KoodoSyncPlugin extends Plugin {
     );
 
     this.addSettingTab(new KoodoSyncSettingTab(this.app, this));
+
+    // 自动释放模板到 <vault>/Koodo Reader Sync/template.md（不覆盖用户已改的）
+    ensureTemplate(this.vaultPath);
 
     this.registerView(VIEW_TYPE_SHELF, (leaf: WorkspaceLeaf) => new ShelfView(leaf, this));
 
@@ -245,6 +249,37 @@ export default class KoodoSyncPlugin extends Plugin {
     return normalizeNotesResponse(raw);
   }
 
+  /** 单本书的目录树（含每节高亮/批注数与 state 里保存的颗粒度计划） */
+  async fetchToc(key: string): Promise<TocResponse> {
+    return await this.bridge.call<TocResponse>(['--toc', '--key', key, '--state', this.statePath()], {
+      timeoutMs: 120000,
+    });
+  }
+
+  /** 只预览（--job dry-run），不写盘、不更新 state、不通知 */
+  async previewSync(books: SyncBookRef[], opts: { overwriteEdited?: boolean; force?: boolean } = {}): Promise<JobReport> {
+    return await this.runSync(books, { ...opts, dry: true });
+  }
+
+  /** 把某本书的颗粒度计划直接写进 state.json（不依赖 Calibre，立即生效） */
+  saveBookPlan(key: string, plan: BookPlan): BookPlan {
+    const norm = normalizePlan(plan);
+    const st: any = this.readState();
+    if (!st.books || typeof st.books !== 'object') st.books = {};
+    const prev = st.books[key] && typeof st.books[key] === 'object' ? st.books[key] : {};
+    st.books[key] = { ...prev, plan: norm };
+    const p = this.statePath();
+    try {
+      fs.mkdirSync(path.dirname(p), { recursive: true });
+      const tmp = p + '.tmp';
+      fs.writeFileSync(tmp, JSON.stringify(st, null, 1), 'utf8');
+      fs.renameSync(tmp, p);
+    } catch (e) {
+      console.error('[koodo-sync] save plan failed:', e);
+    }
+    return norm;
+  }
+
   /** 调桥接 --job，把给定书按当前设置（默认颗粒度、outDir）同步进库 */
   async runSync(books: SyncBookRef[], opts: { overwriteEdited?: boolean; force?: boolean; dry?: boolean } = {}): Promise<JobReport> {
     const job = buildJob({
@@ -334,7 +369,7 @@ export default class KoodoSyncPlugin extends Plugin {
     }
   }
 
-  /** 书架里点「导入」/「导入所选」用：按每本书当前设置（默认颗粒度）同步 */
+  /** 书架里点「导入」/「导入所选」/ 详情页确认导入用：按每本书当前计划（state plan，缺省用默认）同步 */
   async runSyncForBooks(books: SyncBookRef[], prefixName?: string): Promise<void> {
     if (!books.length) return;
     await this.runJobWithNotices(async () => ({ books, prefixName }));
