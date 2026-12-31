@@ -1115,7 +1115,7 @@ def cmd_job(args, cfg):
             new_files = {}
             key_file = {}
             same_target = (st_book.get("target") or "") == target_rel
-            force_all = global_force or bool(ent.get("force")) or overwrite_edited
+            force_all = global_force or bool(ent.get("force")) or overwrite_edited or bool(st_book.get("forceOverwrite"))
 
             for n in picked:
                 blocks, count, tags = K.subtree_blocks(n, cfg_local, n.level)
@@ -1281,6 +1281,7 @@ def cmd_job(args, cfg):
                     "key_file": key_file,
                     "importedAt": time.strftime("%Y-%m-%d %H:%M:%S"),
                     "plan": plan,
+                    "forceOverwrite": bool(st_book.get("forceOverwrite")),
                 }
         except Exception as e:
             res["status"] = "error"
@@ -1310,6 +1311,19 @@ def _root_for_key(recs, key):
             if kid.get("key") == key:
                 return r, children.get(r.get("key"), [])
     return None, []
+
+
+def _heading_before_block(text, block_id):
+    """生成文件里块 ID 所在行往上找最近的 Markdown 标题（就是「最近的父标题」）。"""
+    lines = text.splitlines()
+    for i, ln in enumerate(lines):
+        if block_id in ln:
+            for j in range(i - 1, -1, -1):
+                m = re.match(r"^#{1,6}[ \t]+(.+?)\s*#*\s*$", lines[j])
+                if m:
+                    return m.group(1).strip()
+            return ""
+    return ""
 
 
 def cmd_locate(args, cfg):
@@ -1355,9 +1369,13 @@ def cmd_locate(args, cfg):
         fp = os.path.join(cfg.get("vault") or "", target.replace("\\", "/"), file_name)
         txt = _read_text(fp) or ""
         has_block = (" " + block_id) in txt or txt.rstrip().endswith(block_id)
+    heading = ""
+    if has_block:
+        fp = os.path.join(cfg.get("vault") or "", target.replace("\\", "/"), file_name)
+        heading = _heading_before_block(_read_text(fp) or "", block_id)
     return {"ok": True, "key": args.key, "rootKey": root.get("key") or "", "bookKey": bk,
             "target": target, "file": file_name, "blockId": block_id, "hasBlock": has_block,
-            "copyText": info.get("text") or ""}
+            "heading": heading, "copyText": info.get("text") or ""}
 
 
 # ---------------------------------------------------------------- main

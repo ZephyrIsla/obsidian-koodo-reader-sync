@@ -49,6 +49,8 @@ export class BookDetailPage {
   private previewing = false;
   private busy = false;
   private savedFlash = '';
+  /** 按书：强制覆盖已手改内容（state.books[key].forceOverwrite） */
+  private forceOverwrite = false;
 
   constructor(opts: BookDetailOptions) {
     this.plugin = opts.plugin;
@@ -86,6 +88,7 @@ export class BookDetailPage {
     this.previewing = false;
     this.busy = this.plugin.isBusy();
     this.savedFlash = '';
+    this.forceOverwrite = this.plugin.bookForceOverwrite(book.key);
     void this.load();
   }
 
@@ -295,12 +298,19 @@ export class BookDetailPage {
       attr: { type: 'button', title: this.t(collapsed ? 'detail.expand' : 'detail.collapse') },
     });
     if (hasKids) {
+      chev.setAttr('aria-expanded', collapsed ? 'false' : 'true');
       chev.addEventListener('click', (ev) => {
         ev.stopPropagation();
-        if (this.collapsed.has(n.path)) this.collapsed.delete(n.path);
-        else this.collapsed.add(n.path);
-        wrap.toggleClass('is-collapsed', this.collapsed.has(n.path));
-        chev.setText(this.collapsed.has(n.path) ? '▸' : '▾');
+        const next = !this.collapsed.has(n.path);
+        if (next) this.collapsed.add(n.path);
+        else this.collapsed.delete(n.path);
+        wrap.toggleClass('is-collapsed', next);
+        // 必须同时折叠子节点容器（CSS 是 .koodo-toc-children.is-collapsed { display:none }）
+        const kidsEl = wrap.querySelector('.koodo-toc-children');
+        if (kidsEl) kidsEl.toggleClass('is-collapsed', next);
+        chev.setText(next ? '▸' : '▾');
+        chev.setAttr('aria-expanded', next ? 'false' : 'true');
+        chev.setAttr('title', this.t(next ? 'detail.expand' : 'detail.collapse'));
       });
     }
 
@@ -343,7 +353,18 @@ export class BookDetailPage {
     if (!toc) return;
 
     const panel = side.createDiv({ cls: 'koodo-detail-panel' });
-    panel.createDiv({ cls: 'koodo-detail-pane-title', text: this.t('detail.granularity') });
+    const granHead = panel.createDiv({ cls: 'koodo-detail-gran-head' });
+    granHead.createDiv({ cls: 'koodo-detail-pane-title', text: this.t('detail.granularity') });
+    const forceBtn = granHead.createEl('button', {
+      cls: 'koodo-detail-force-btn' + (this.forceOverwrite ? ' is-active' : ''),
+      text: this.t('detail.forceOverwrite'),
+      attr: {
+        type: 'button',
+        'aria-pressed': this.forceOverwrite ? 'true' : 'false',
+        title: this.t('detail.forceOverwriteTip'),
+      },
+    });
+    forceBtn.addEventListener('click', () => this.toggleForceOverwrite());
 
     const seg = panel.createDiv({ cls: 'koodo-seg koodo-detail-modes' });
     const modes: Array<{ m: Mode; key: MessageKey }> = [
@@ -569,6 +590,15 @@ export class BookDetailPage {
     if (kids) kids.toggleClass('is-collapsed', collapsed);
     const chev = el.querySelector('.koodo-toc-chevron');
     if (chev) chev.setText(collapsed ? '▸' : '▾');
+  }
+
+  /** 按书切换「强制覆盖已手改内容」：写入 state.books[key].forceOverwrite，预览与同步都会生效 */
+  private toggleForceOverwrite(): void {
+    this.forceOverwrite = !this.forceOverwrite;
+    this.plugin.setBookForceOverwrite(this.bookKey, this.forceOverwrite);
+    this.preview = null;
+    this.savedFlash = this.t(this.forceOverwrite ? 'detail.forceOn' : 'detail.forceOff');
+    this.renderSidebar();
   }
 
   // 侧栏里只需要重绘控制区，树保持不动

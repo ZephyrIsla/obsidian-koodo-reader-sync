@@ -23,6 +23,8 @@ const LINK_REF_SVG = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 5
 
 const FILE_SYMLINK_SVG = '<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-file-symlink koodo-btn-svg koodo-btn-svg-line" aria-hidden="true"><path d="M4 11V4a2 2 0 0 1 2-2h8a2.4 2.4 0 0 1 1.706.706l3.588 3.588A2.4 2.4 0 0 1 20 8v12a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2v-3a2 2 0 0 1 2-2h7"/><path d="M14 2v5a1 1 0 0 0 1 1h5"/><path d="m10 18 3-3-3-3"/></svg>';
 
+const OPEN_SVG = '<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-external-link koodo-btn-svg koodo-btn-svg-line" aria-hidden="true"><path d="M15 3h6v6"/><path d="M10 14 21 3"/><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/></svg>';
+
 const INFO_SVG =
   '<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-info preview-icon"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4"/><path d="M12 8h.01"/></svg>';
 
@@ -49,6 +51,8 @@ export class NotesPage {
   private scrollEl: HTMLElement | null = null;
   private gridEl: HTMLElement | null = null;
   private cols: HTMLElement[] = [];
+  /** 两列当前累计高度（用于「加载更多」时把卡片放进较矮的一列，避免末尾留下大空位） */
+  private colHeights: number[] = [];
   private loadMoreEl: HTMLButtonElement | null = null;
 
   private kind: NoteKind | null = null;
@@ -120,6 +124,7 @@ export class NotesPage {
     this.scrollEl = null;
     this.gridEl = null;
     this.cols = [];
+    this.colHeights = [];
     this.loadMoreEl = null;
   }
 
@@ -418,6 +423,7 @@ export class NotesPage {
     const grid = scroll.createDiv({ cls: 'koodo-notes-grid' });
     this.gridEl = grid;
     this.cols = [grid.createDiv({ cls: 'koodo-notes-col' }), grid.createDiv({ cls: 'koodo-notes-col' })];
+    this.colHeights = [0, 0];
     this.rendered = 0;
     this.renderNextPage();
     scroll.addEventListener('scroll', () => {
@@ -470,12 +476,32 @@ export class NotesPage {
     if (!grid || !scroll) return;
     const end = Math.min(this.filtered.length, this.pageCount * NOTES_PAGE_SIZE);
     for (let i = this.rendered; i < end; i++) {
-      const card = this.buildCard(this.filtered[i]);
-      const col = this.cols.length ? this.cols[i % this.cols.length] : grid;
+      const item = this.filtered[i];
+      const card = this.buildCard(item);
+      // 最短列优先：每次把卡片放进当前高度更矮的一列（不再是 i % 2 交替，卡高差大时不会越积越偏）
+      let ci = 0;
+      if (this.cols.length > 1 && this.colHeights.length === this.cols.length) {
+        ci = this.colHeights[0] <= this.colHeights[1] ? 0 : 1;
+      }
+      const col = this.cols.length ? this.cols[ci] : grid;
       col.appendChild(card);
+      if (this.colHeights.length > ci) {
+        const real = Number((card as any).offsetHeight) || 0;
+        const h = real > 0 ? real : this.estimateCardHeight(item);
+        this.colHeights[ci] += h + 14;
+      }
     }
     this.rendered = end;
     this.updateLoadMore(scroll);
+  }
+
+  /** 没有布局高度时（隐藏 / 无头测试）按字数粗估卡片高度，只用于挑较矮的列 */
+  private estimateCardHeight(n: NoteItem): number {
+    const lineCount = (t: string) => (t ? Math.ceil(t.length / 40) : 0);
+    let h = 82 + lineCount(n.kind === 'note' ? n.notes : n.text) * 21;
+    if (n.kind === 'note' && n.text) h += 18 + lineCount(n.text) * 20;
+    if (n.tags.length || n.color) h += 24;
+    return h + 28;
   }
 
   private updateLoadMore(scroll: HTMLElement): void {
@@ -516,12 +542,32 @@ export class NotesPage {
     }
   }
 
-  /** 块链接 `[[路径#^k-key]]` / 块引用 `![[路径#^k-key]]`（路径为库内相对路径，不含 .md） */
-  private noteLink(loc: LocateResult, embed: boolean): string {
+  /** 块链接 `[[路径#^k-key|别名]]` / 块引用 `![[路径#^k-key]]`（嵌入不加别名，否则不再嵌入）；路径为库内相对路径，不含 .md */
+  private noteLink(loc: LocateResult, embed: boolean, alias = ''): string {
     const target = String(loc.target || '').replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
     const file = String(loc.file || '').replace(/\.md$/i, '');
     if (!target || !file || !loc.blockId) return '';
-    return `${embed ? '!' : ''}[[${target}/${file}#${loc.blockId}]]`;
+    const al = !embed && alias ? `|${alias}` : '';
+    return `${embed ? '!' : ''}[[${target}/${file}#${loc.blockId}${al}]]`;
+  }
+
+  /**
+   * 复制块链接用的别名（按设置 linkAliasMode）：
+   *   none              不使用别名
+   *   file-heading      文件名-最近的父标题（没有则文件名）
+   *   book-file-heading 书名-文件名-最近的父标题（没有则书名-文件名）【默认】
+   *   heading           最近的父标题（没有则文件名）
+   */
+  private linkAlias(loc: LocateResult, n: NoteItem): string {
+    const mode = this.plugin.settings.linkAliasMode;
+    if (mode === 'none') return '';
+    const fileBase = String(loc.file || '').replace(/\.md$/i, '');
+    const heading = String(loc.heading || '').trim();
+    let alias = '';
+    if (mode === 'file-heading') alias = heading ? `${fileBase}-${heading}` : fileBase;
+    else if (mode === 'heading') alias = heading || fileBase;
+    else alias = heading ? `${n.bookName}-${fileBase}-${heading}` : `${n.bookName}-${fileBase}`;
+    return alias.replace(/[\r\n]+/g, ' ').replace(/\|/g, '-').replace(/\[/g, '(').replace(/\]/g, ')').trim();
   }
 
   private async copyToClipboard(text: string, okKey: MessageKey): Promise<void> {
@@ -545,7 +591,7 @@ export class NotesPage {
       new Notice(this.t('notes.needResync'), 6000);
       return;
     }
-    const link = this.noteLink(loc, embed);
+    const link = this.noteLink(loc, embed, embed ? '' : this.linkAlias(loc, n));
     if (!link) {
       new Notice(this.t('notes.needResync'), 6000);
       return;
@@ -642,7 +688,7 @@ export class NotesPage {
       ev.stopPropagation();
       void this.jumpToNote(n, jumpBtn);
     });
-    const openBtn = addBtn('koodo-note-open', this.t('shelf.menu.openKoodo'), undefined, '↗');
+    const openBtn = addBtn('koodo-note-open', this.t('shelf.menu.openKoodo'), OPEN_SVG);
     openBtn.addEventListener('click', (ev) => {
       ev.stopPropagation();
       window.open('koodo-reader://open-note?noteKey=' + encodeURIComponent(n.key), '_blank');

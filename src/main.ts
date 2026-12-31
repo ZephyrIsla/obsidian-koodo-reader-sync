@@ -40,6 +40,8 @@ export interface LocateResult {
   blockId: string;
   /** 目标文件里是否真的写着这个块 ID（旧文件 / 手改跳过为 false） */
   hasBlock: boolean;
+  /** 该条标注在生成文件里最近的 Markdown 父标题（没有则空串）——复制块链接的别名用 */
+  heading: string;
   /** 复制文本：跟随正文组装（原文 + para_gap 空行 + note_prefix + 批注） */
   copyText: string;
 }
@@ -302,6 +304,32 @@ export default class KoodoSyncPlugin extends Plugin {
       console.error('[koodo-sync] save plan failed:', e);
     }
     return norm;
+  }
+
+  /** 每本书：是否强制覆盖已手改内容（存 state.books[key].forceOverwrite，同步 / 预览由桥接读取） */
+  bookForceOverwrite(key: string): boolean {
+    try {
+      const st = this.readState();
+      return !!(st.books && st.books[key] && st.books[key].forceOverwrite);
+    } catch (e) {
+      return false;
+    }
+  }
+
+  setBookForceOverwrite(key: string, on: boolean): void {
+    const st: any = this.readState();
+    if (!st.books || typeof st.books !== 'object') st.books = {};
+    const prev = st.books[key] && typeof st.books[key] === 'object' ? st.books[key] : {};
+    st.books[key] = { ...prev, forceOverwrite: !!on };
+    const p = this.statePath();
+    try {
+      fs.mkdirSync(path.dirname(p), { recursive: true });
+      const tmp = p + '.tmp';
+      fs.writeFileSync(tmp, JSON.stringify(st, null, 1), 'utf8');
+      fs.renameSync(tmp, p);
+    } catch (e) {
+      console.error('[koodo-sync] save force overwrite failed:', e);
+    }
   }
 
   /** 调桥接 --job，把给定书按当前设置（默认颗粒度、outDir）同步进库 */

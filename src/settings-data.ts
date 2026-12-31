@@ -23,6 +23,8 @@ export const DEFAULT_TAG_PRESETS: TagPresets = {
 export type ShelfViewMode = 'cover' | 'card' | 'list';
 export type ShelfSortKey = 'progress' | 'recent' | 'name';
 export type ShelfSortOrder = 'asc' | 'desc';
+/** 复制块链接时链接别名的拼法（见 README） */
+export type LinkAliasMode = 'none' | 'file-heading' | 'book-file-heading' | 'heading';
 
 export interface KoodoSyncSettings {
   language: LanguageSetting;
@@ -40,6 +42,8 @@ export interface KoodoSyncSettings {
   createEmptyLeaf: boolean;
   /** 每条标注末尾写 ^k-<key> 块 ID（用于跳转到笔记对应段落 / 复制块链接与块引用）；默认开 */
   blockIds: boolean;
+  /** 复制块链接的别名模式；默认 'book-file-heading'（书名-文件名-最近的父标题） */
+  linkAliasMode: LinkAliasMode;
   tagPreset: string;
   tagPresets: TagPresets;
   autoSync: boolean;
@@ -66,6 +70,7 @@ export const DEFAULT_SETTINGS: KoodoSyncSettings = {
   createEmptyConnector: false,
   createEmptyLeaf: false,
   blockIds: true,
+  linkAliasMode: 'book-file-heading',
   tagPreset: 'semantic',
   tagPresets: DEFAULT_TAG_PRESETS,
   autoSync: false,
@@ -141,6 +146,10 @@ export function normalizeSettings(raw: any): KoodoSyncSettings {
     createEmptyConnector: r.createEmptyConnector !== undefined ? !!r.createEmptyConnector : !!r.createEmpty,
     createEmptyLeaf: r.createEmptyLeaf !== undefined ? !!r.createEmptyLeaf : !!r.createEmpty,
     blockIds: r.blockIds === undefined ? true : !!r.blockIds,
+    linkAliasMode:
+      r.linkAliasMode === 'none' || r.linkAliasMode === 'file-heading' || r.linkAliasMode === 'heading'
+        ? r.linkAliasMode
+        : 'book-file-heading',
     tagPreset: preset,
     tagPresets: presets,
     autoSync: !!r.autoSync,

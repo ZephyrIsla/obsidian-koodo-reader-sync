@@ -1224,7 +1224,8 @@
   line-height: 17px;
   white-space: nowrap;
 }
-.koodo-toc-children.is-collapsed {
+.koodo-toc-children.is-collapsed,
+.koodo-toc-node.is-collapsed > .koodo-toc-children {
   display: none;
 }
 .koodo-toc-check {
@@ -1363,4 +1364,41 @@
 }
 .markdown-source-view.mod-cm6 .cm-line:hover .cm-blockid {
   opacity: 0.55;
+}
+
+
+/* ---------------- detail: force overwrite button (next to granularity) ---------------- */
+.koodo-detail-gran-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.koodo-detail-gran-head .koodo-detail-pane-title {
+  margin-bottom: 0;
+}
+.koodo-detail-force-btn {
+  height: auto;
+  margin: 0;
+  padding: 3px 9px;
+  border-radius: 12px;
+  border: 1px solid var(--background-modifier-border);
+  background: var(--background-primary);
+  color: var(--text-muted);
+  font-size: 11.5px;
+  font-family: inherit;
+  line-height: 1.5;
+  cursor: pointer;
+  box-shadow: none;
+  white-space: nowrap;
+}
+.koodo-detail-force-btn:hover {
+  color: var(--text-normal);
+  background: var(--background-modifier-hover);
+}
+.koodo-detail-force-btn.is-active {
+  background: var(--interactive-accent);
+  border-color: transparent;
+  color: var(--text-on-accent);
 }

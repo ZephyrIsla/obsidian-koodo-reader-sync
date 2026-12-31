@@ -75,6 +75,12 @@ export const en = {
   'settings.createEmptyConnector.name': 'Create files for empty parent sections',
   'settings.createEmptyConnector.desc':
     'Frontmatter-only connector files for a section without its own highlights/notes whose content lives in separately generated child files.',
+  'settings.linkAlias.name': 'Block link alias',
+  'settings.linkAlias.desc': 'When copying a block link, append a readable alias ([[path#^k-…|alias]]). "Nearest parent heading" means the closest Markdown sub-heading above that annotation in the generated note. Block references are embeds (![[…]]) and are never given an alias.',
+  'settings.linkAlias.none': '1. No alias',
+  'settings.linkAlias.fileHeading': '2. File name-nearest heading (file name if none)',
+  'settings.linkAlias.bookFileHeading': '3. Book title-file name-nearest heading (book title-file name if none)',
+  'settings.linkAlias.heading': '4. Nearest heading only (file name if none)',
   'settings.blockIds.name': 'Write a block ID for every annotation',
   'settings.blockIds.desc': 'Appends a ^k-… block ID to every highlight / note (hidden in the editor until the cursor is on that line), used by "Jump to note" and copying block links / references. When off: newly synced notes get no block IDs, jumps can only open the file (no exact passage), and block links / references are unavailable. Existing IDs stay until the book is re-synced (hand-edited files are still skipped).',
   'settings.createEmptyLeaf.name': 'Create files for empty leaf sections',
@@ -227,6 +233,10 @@ export const en = {
   'detail.expand': 'Expand',
   'detail.collapse': 'Collapse',
   'detail.cover': 'Book',
+  'detail.forceOverwrite': 'Overwrite hand-edited files',
+  'detail.forceOverwriteTip': 'When on, the next sync and preview will overwrite files you edited by hand (by default they are skipped and reported as hand-edited). Saved per book in state.json.',
+  'detail.forceOn': 'Force overwrite is ON: hand-edited files will be overwritten.',
+  'detail.forceOff': 'Force overwrite is OFF: hand-edited files will be skipped again.',
 };
 
 export type MessageKey = keyof typeof en;

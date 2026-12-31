@@ -166,6 +166,21 @@ export class KoodoSyncSettingTab extends PluginSettingTab {
       });
 
     new Setting(containerEl)
+      .setName(t('settings.linkAlias.name'))
+      .setDesc(t('settings.linkAlias.desc'))
+      .addDropdown((dd) => {
+        dd.addOption('none', t('settings.linkAlias.none'));
+        dd.addOption('file-heading', t('settings.linkAlias.fileHeading'));
+        dd.addOption('book-file-heading', t('settings.linkAlias.bookFileHeading'));
+        dd.addOption('heading', t('settings.linkAlias.heading'));
+        dd.setValue(s.linkAliasMode);
+        dd.onChange(async (v) => {
+          s.linkAliasMode = v === 'none' || v === 'file-heading' || v === 'heading' ? v : 'book-file-heading';
+          await plugin.saveSettings();
+        });
+      });
+
+    new Setting(containerEl)
       .setName(t('settings.depth.name'))
       .setDesc(t('settings.depth.desc'))
       .addDropdown((dd) => {
