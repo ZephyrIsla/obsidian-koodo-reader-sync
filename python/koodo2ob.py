@@ -57,7 +57,7 @@ DEFAULT_CONFIG = {
     "use_toc": True,           # True=按 epub 标题层级；False=按 Koodo 的 chapter 分组
     "depth": 1,                # 默认拆到第几级标题：1=一章一文件，2=小节也单独成文件
     "create_empty": False,     # 旧版总开关（兼容）；新配置请用下面两个细分开关
-    "create_empty_connector": False,  # 无内容但有子节点的父章节：是否也生成（只含 frontmatter 的连接文件）
+    "create_empty_connector": True,   # 无内容、但有「带标注/高亮的子章节单独成文件」up 指向它的连接章节：是否也生成（默认开；没有内容子文件的空章节不生成）
     "create_empty_leaf": False,       # 无子节点且无内容的空章节：是否也生成空文件
 
     # ---------------- 文件名与文件夹
@@ -2551,8 +2551,11 @@ def _filter_empty_picked(picked, flat, empty_connector, empty_leaf):
     """按两个开关过滤“最终文件内容为空”的节点。
 
     空 = 自己没内容，且子树里有内容的节点都已经被单独成文件（所以它的文件只会是空壳）。
-      - 有子节点 → 连接节点，由 empty_connector 控制
-      - 无子节点 → 叶子空节点，由 empty_leaf 控制
+      - n.recs 非空 / 有未成文件的子节内容（内容会并进这个文件） → 不是空文件，必保留；
+      - 空文件但有带内容的后代（has_recs，且内容都在单独成文件的子节点里）→ 连接节点：
+        只有当它有「带内容/标注的子节点单独成文件、up 指向它」时才需要，由 empty_connector 控制；
+        整棵子树都没有内容（has_recs False）的章节不算连接节点，不会生成；
+      - 无子节点且无内容的空叶子 → 由 empty_leaf 控制。
     """
     picked_ids = {id(n) for n in picked}
 
@@ -2566,14 +2569,15 @@ def _filter_empty_picked(picked, flat, empty_connector, empty_leaf):
 
     keep = set()
     for n in picked:
-        if not empty_output(n):
+        if n.recs or n.has_recs:
+            if not empty_output(n):
+                keep.add(id(n))
+            elif empty_connector:
+                # 连接节点：只有它下面确实有带内容/标注的子文件（picked 且 has_recs）需要 up 指向它时才建
+                if any(id(c) in picked_ids and c.has_recs for c in n.children):
+                    keep.add(id(n))
+        elif not n.children and empty_leaf:
             keep.add(id(n))
-        elif n.children:
-            if empty_connector:
-                keep.add(id(n))
-        else:
-            if empty_leaf:
-                keep.add(id(n))
     return [n for n in flat if id(n) in keep]
 
 
@@ -2605,10 +2609,7 @@ def plan_nodes(roots, want, depth, create_empty=False, create_empty_connector=No
         if n.level <= depth:
             if n.has_recs:
                 out.append(n)
-            elif n.children:
-                if ec:
-                    out.append(n)
-            elif el:
+            elif not n.children and el:
                 out.append(n)
         for c in n.children:
             walk(c)

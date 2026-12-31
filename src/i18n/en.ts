@@ -80,15 +80,15 @@ export const en = {
   'settings.sync.heading': 'Sync',
   'settings.createEmptyConnector.name': 'Create files for empty parent sections',
   'settings.createEmptyConnector.desc':
-    'Frontmatter-only connector files for a section without its own highlights/notes whose content lives in separately generated child files.',
+    'On by default. Frontmatter-only connector files are created only when the section has child sections with highlights/notes that become separate files and whose up link points to it. Empty sections with no annotated content anywhere in their subtree get no file.',
   'settings.linkAlias.name': 'Block link alias',
-  'settings.linkAlias.desc': 'When copying a block link, append a readable alias ([[path#^k-…|alias]]). "Nearest parent heading" means the closest Markdown sub-heading above that annotation in the generated note. Block references are embeds (![[…]]) and are never given an alias.',
+  'settings.linkAlias.desc': 'When copying a block link / block reference, append a readable alias ([[path#^k-…|alias]], ![[path#^k-…|alias]]). "Nearest parent heading" means the closest Markdown sub-heading above that annotation in the generated note. Block references with an alias still embed normally, and the alias stays if you later change ![[…]] to [[…]].',
   'settings.linkAlias.none': '1. No alias',
   'settings.linkAlias.fileHeading': '2. File name-nearest heading (file name if none)',
   'settings.linkAlias.bookFileHeading': '3. Book title-file name-nearest heading (book title-file name if none)',
   'settings.linkAlias.heading': '4. Nearest heading only (file name if none)',
   'settings.blockIds.name': 'Write a block ID for every annotation',
-  'settings.blockIds.desc': 'Appends a ^k-… block ID to every highlight / note (hidden in the editor until the cursor is on that line), used by "Jump to note" and copying block links / references. When off: newly synced notes get no block IDs, jumps can only open the file (no exact passage), and block links / references are unavailable. Existing IDs stay until the book is re-synced (hand-edited files are still skipped).',
+  'settings.blockIds.desc': 'Appends a ^k-… block ID to every highlight / note (hidden in the editor until the cursor is placed on that line; hovering does not reveal it), used by "Jump to note" and copying block links / references. When off: newly synced notes get no block IDs, jumps can only open the file (no exact passage), and block links / references are unavailable. Existing IDs stay until the book is re-synced (hand-edited files are still skipped).',
   'settings.createEmptyLeaf.name': 'Create files for empty leaf sections',
   'settings.createEmptyLeaf.desc':
     'Also generate frontmatter-only files for leaf sections with no highlights/notes (off by default).',

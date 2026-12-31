@@ -330,9 +330,10 @@ export class BookDetailPage {
       this.checkboxes.set(n.path, cb);
     }
 
+    const label = this.tocLabel(n);
     row.createSpan({
       cls: 'koodo-toc-title',
-      text: (n.num ? n.num + ' ' : '') + n.title,
+      text: label,
       attr: { title: n.title },
     });
     row.createSpan({
@@ -345,6 +346,27 @@ export class BookDetailPage {
       const kids = wrap.createDiv({ cls: 'koodo-toc-children' + (collapsed ? ' is-collapsed' : '') });
       for (const c of n.children) this.buildNode(kids, c);
     }
+  }
+
+  /**
+   * 目录节点显示的文字 = 开启「文件名加上编号」时生成笔记的文件名样式：
+   *   {num} {chapter}（num = 重排后的编号，chapter = 去掉重复序列名/中文序号后的 rest）；
+   *   关闭时按原书标题原样显示（不加编号、不改写）。
+   */
+  private tocLabel(n: TocNode): string {
+    const clean = (v: string) =>
+      String(v || '')
+        .replace(/[\\/:*?"<>|\r\n\t]/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim()
+        .slice(0, 80)
+        .replace(/[ .]+$/, '');
+    const title = String(n.title || '');
+    const num = String(n.num || '').trim();
+    if (!this.plugin.settings.filenameNumbering) return clean(title) || title;
+    const rest = String(n.rest || '').trim();
+    const raw = num && rest ? `${num} ${rest}` : num || rest || title;
+    return clean(raw) || raw;
   }
 
   private buildSide(side: HTMLElement): void {

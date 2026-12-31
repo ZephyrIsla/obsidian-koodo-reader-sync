@@ -73,7 +73,7 @@ export const DEFAULT_SETTINGS: KoodoSyncSettings = {
   koodoDir: '',
   outDir: 'Learning/A.Books Contect&Notes',
   depth: 1,
-  createEmptyConnector: false,
+  createEmptyConnector: true,
   createEmptyLeaf: false,
   blockIds: true,
   linkAliasMode: 'book-file-heading',
@@ -151,7 +151,12 @@ export function normalizeSettings(raw: any): KoodoSyncSettings {
     koodoDir: normalizeKoodoDir(typeof r.koodoDir === 'string' ? r.koodoDir : ''),
     outDir: typeof r.outDir === 'string' && r.outDir.trim() ? r.outDir.trim() : DEFAULT_SETTINGS.outDir,
     depth,
-    createEmptyConnector: r.createEmptyConnector !== undefined ? !!r.createEmptyConnector : !!r.createEmpty,
+    createEmptyConnector:
+      r.createEmptyConnector !== undefined
+        ? !!r.createEmptyConnector
+        : r.createEmpty !== undefined
+          ? !!r.createEmpty
+          : true,
     createEmptyLeaf: r.createEmptyLeaf !== undefined ? !!r.createEmptyLeaf : !!r.createEmpty,
     blockIds: r.blockIds === undefined ? true : !!r.blockIds,
     linkAliasMode:

@@ -542,12 +542,16 @@ export class NotesPage {
     }
   }
 
-  /** 块链接 `[[路径#^k-key|别名]]` / 块引用 `![[路径#^k-key]]`（嵌入不加别名，否则不再嵌入）；路径为库内相对路径，不含 .md */
+  /**
+   * 块链接 `[[路径#^k-key|别名]]` / 块引用 `![[路径#^k-key|别名]]`；路径为库内相对路径，不含 .md。
+   * 块引用同样加别名（Obsidian 里 `![[…|别名]]` 该嵌入还是嵌入、不会只显示文字；以后想把
+   * `![[…]]` 改成 `[[…]]` 时别名已经在了，不用重新复制）。
+   */
   private noteLink(loc: LocateResult, embed: boolean, alias = ''): string {
     const target = String(loc.target || '').replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
     const file = String(loc.file || '').replace(/\.md$/i, '');
     if (!target || !file || !loc.blockId) return '';
-    const al = !embed && alias ? `|${alias}` : '';
+    const al = alias ? `|${alias}` : '';
     return `${embed ? '!' : ''}[[${target}/${file}#${loc.blockId}${al}]]`;
   }
 
@@ -591,7 +595,7 @@ export class NotesPage {
       new Notice(this.t('notes.needResync'), 6000);
       return;
     }
-    const link = this.noteLink(loc, embed, embed ? '' : this.linkAlias(loc, n));
+    const link = this.noteLink(loc, embed, this.linkAlias(loc, n));
     if (!link) {
       new Notice(this.t('notes.needResync'), 6000);
       return;
