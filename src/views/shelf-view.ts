@@ -64,6 +64,8 @@ export class ShelfView extends ItemView {
   private notesPage: NotesPage;
   private detailPage: BookDetailPage;
   private detailKey: string | null = null;
+  /** 进详情页前书架列表的滚动位置（返回书架时滚回原处，不要跳回顶部） */
+  private shelfScroll = 0;
   private catalog: ShelfCatalog | null = null;
   private loading = false;
   private error = '';
@@ -171,6 +173,7 @@ export class ShelfView extends ItemView {
   }
 
   private openBookDetail(book: ShelfBook): void {
+    this.shelfScroll = this.contentWrap?.scrollTop ?? 0;
     this.detailKey = book.key;
     this.selected.clear();
     this.renderMode();
@@ -179,6 +182,7 @@ export class ShelfView extends ItemView {
   private closeBookDetail(): void {
     this.detailKey = null;
     this.renderMode();
+    if (this.contentWrap) this.contentWrap.scrollTop = this.shelfScroll;
   }
 
   private sortOrder(): SortOrder {
@@ -568,14 +572,21 @@ export class ShelfView extends ItemView {
         this.detailPage.refreshBusy();
       } else {
         this.updateToolbarState();
+        // 刷新书目时保持书架滚动位置（后台同步完成 / 返回书架后的重绘别跳回顶部）
+        const keepScroll = this.contentWrap?.scrollTop ?? 0;
         this.renderContent();
+        if (this.contentWrap) this.contentWrap.scrollTop = keepScroll;
         this.renderBatch();
       }
     } catch (e) {
       if (seq !== this.loadSeq || !this.root) return;
       this.loading = false;
       this.error = this.plugin.describeError(e);
-      if (!this.notesKind()) this.renderContent();
+      if (!this.notesKind()) {
+        const keepScroll = this.contentWrap?.scrollTop ?? 0;
+        this.renderContent();
+        if (this.contentWrap) this.contentWrap.scrollTop = keepScroll;
+      }
     }
   }
 

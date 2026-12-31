@@ -743,6 +743,11 @@ def parse_nav_html(raw):
             break
     if picked is None:
         for nv in p.navs:
+            if "landmark" not in nv["type"] and "page-list" not in nv["type"] and nv["items"]:
+                picked = nv
+                break
+    if picked is None:
+        for nv in p.navs:
             if nv["items"]:
                 picked = nv
                 break
@@ -933,7 +938,7 @@ _TOC_FOOT_RE = re.compile(r"[\[［【（(]\s*[0-9０-９]+\s*[\]］】）)]")
 def _toc_norm(s):
     """比较用：小写、去脚注号 [12]、只留字母数字和汉字"""
     s = _TOC_FOOT_RE.sub("", (s or "").lower())
-    return re.sub(r"[^0-9a-z\u00c0-\u024f\u4e00-\u9fff]+", "", s)
+    return re.sub(r"[^0-9a-z\u00c0-\u024f\u2160-\u217f\u4e00-\u9fff]+", "", s)
 
 
 def _toc_strip_numwords(rest):
@@ -954,7 +959,7 @@ def _toc_strip_numwords(rest):
 def _toc_core(s):
     """去掉「第X章 / Chapter N / Part N」编号前缀后的比较串（判断章节名装饰用）"""
     raw = _TOC_FOOT_RE.sub("", (s or "").lower())
-    c = re.sub(r"[^0-9a-z\u00c0-\u024f\u4e00-\u9fff]+", "", raw)
+    c = re.sub(r"[^0-9a-z\u00c0-\u024f\u2160-\u217f\u4e00-\u9fff]+", "", raw)
     m = _TOC_PREFIX_RE.match(c)
     if m:
         rest = c[m.end():]
@@ -979,7 +984,7 @@ def _toc_core(s):
 
 
 def _toc_is_bare_num(s):
-    """标题只有序号（一 / 二 / 3 / IV）→ 不当小节标题"""
+    """标题只有序号（一 / 二 / 3 / IV / One）→ 不当小节标题"""
     raw = re.sub(r"\s+", "", (s or "")).strip("（）()[]【】.、")
     if not raw:
         return True
@@ -987,7 +992,9 @@ def _toc_is_bare_num(s):
         return True
     if re.fullmatch(r"[" + _TOC_CN_NUM + r"]{1,2}", raw):
         return True
-    return raw.lower() in _TOC_ROMAN
+    if raw.lower() in _TOC_NUM_WORDS or raw.lower() in _TOC_ROMAN:
+        return True
+    return bool(re.fullmatch(r"[IVXLCDM]{1,7}", raw))
 
 
 def _toc_is_furniture(s):
@@ -1024,16 +1031,35 @@ def _merge_toc_headings(heads, book_title, raw_by_doc, cache):
         stack.append(i)
     tcore = [_toc_core(h[3]) for h in heads]
     tkey = [_toc_norm(h[3]) for h in heads]
+    # 同一锚点的目录项（Calibre 的 sigil_toc_id 常把「第X讲」和它第一个小节指向同一个锚点）
+    by_anchor = defaultdict(list)
+    doc_tkey = defaultdict(set)
+    doc_tcore = defaultdict(set)
+    for i, h in enumerate(heads):
+        by_anchor[(h[0], h[1])].append(i)
+        doc_tkey[h[0]].add(tkey[i])
+        if tcore[i]:
+            doc_tcore[h[0]].add(tcore[i])
 
     attached = defaultdict(list)
+    added_seen = defaultdict(set)
     for di in sorted(hs_by_doc):
-        last_norm = None
         for h in hs_by_doc[di]:
             if h["level"] >= 5:
                 continue
             txt = h["text"]
             k = _toc_norm(txt)
-            if not k:
+            if not k or len(k) <= 1:
+                continue
+            # 1~3 个拉丁字母的短词（BY / SOS / A / Now / Tea…）多是装饰或索引字母
+            if re.fullmatch(r"[A-Za-z]{1,3}", txt.strip()):
+                continue
+            if _TOC_CAP_RE.match(txt) or _toc_is_bare_num(txt) or len(txt) > 60:
+                continue
+            if k in _TOC_FURNITURE or _toc_is_furniture(txt):
+                continue
+            hc = _toc_core(txt)
+            if not hc:
                 continue
             jr = bisect.bisect_right(tkeys, (di, h["pos"], 10 ** 9))
             j = jr - 1
@@ -1042,17 +1068,13 @@ def _merge_toc_headings(heads, book_title, raw_by_doc, cache):
             ti = tkeys[j][2]
             if _toc_is_furniture(heads[ti][3]):
                 continue
+            # 与本文档里任一目录项同名/同核 → 是那一条的章节名（锚点常落在标题中间），不重复加
+            if k in doc_tkey[di] or hc in doc_tcore[di]:
+                continue
             cands = [ti] + anc[ti]
             if jr < len(tkeys):
                 tn = tkeys[jr][2]
-                cands += [tn] + anc[tn]
-            if k in _TOC_FURNITURE or _toc_is_furniture(txt):
-                continue
-            if _TOC_CAP_RE.match(txt) or _toc_is_bare_num(txt):
-                continue
-            hc = _toc_core(txt)
-            if not hc:
-                continue
+                cands += [tn] + anc[tn] + by_anchor[(heads[tn][0], heads[tn][1])]
             dup = False
             for ci in cands:
                 cc = tcore[ci]
@@ -1061,14 +1083,22 @@ def _merge_toc_headings(heads, book_title, raw_by_doc, cache):
                 if k == tkey[ci] or hc == cc or (len(hc) >= 3 and hc in cc) or (len(cc) >= 3 and cc in hc):
                     dup = True
                     break
+            # 与目录项同位置且标题是它名字的截短（「后记」vs「后记 顺天才能改命」）→ 装饰
+            if not dup and len(hc) >= 2 and any(
+                    tcore[ci] and (di, h["pos"]) == (heads[ci][0], heads[ci][1]) and
+                    (hc in tcore[ci] or tcore[ci] in hc) for ci in cands):
+                dup = True
             if dup:
                 continue
             toks = re.findall(r"[a-z]{2,}", txt.lower())
             if btok and toks and len(toks) <= 3 and all(t in btok for t in toks):
                 continue
-            if k == last_norm:
+            # 同一父节点下同名标题只留第一条（书里重复的「聚焦」「蒙格語錄」小栏目、重复的「幕间」）
+            seen = added_seen[ti]
+            if k in seen or hc in seen:
                 continue
-            last_norm = k
+            seen.add(k)
+            seen.add(hc)
             attached[ti].append((di, h["pos"], h["level"], txt))
 
     out = []
@@ -1271,27 +1301,33 @@ def load_epub_toc(path):
         order = pkg["spine"]
         names = set(z.namelist())
         heads, kind, cache = [], "h", {}
-        # 1) EPUB3 nav
+        toc_heads = None
+        # 1) EPUB3 nav（先读出来，和 ncx 比较一下）
+        nav_items = []
         if pkg["nav_path"] and pkg["nav_path"] in names:
             try:
                 raw = z.read(pkg["nav_path"]).decode("utf-8", "ignore")
-                items, _meta = parse_nav_html(raw)
+                nav_items, _meta = parse_nav_html(raw)
             except Exception:
-                items = []
-            if items and len(items) >= 2:
-                heads = build_toc_heads(z, items, posixpath.dirname(pkg["nav_path"]), order)
-                if heads:
-                    kind = "nav"
+                nav_items = []
         # 2) EPUB2 ncx
-        if not heads and pkg["ncx_path"] and pkg["ncx_path"] in names:
+        ncx_items = []
+        if pkg["ncx_path"] and pkg["ncx_path"] in names:
             try:
-                items = parse_ncx(z.read(pkg["ncx_path"]))
+                ncx_items = parse_ncx(z.read(pkg["ncx_path"]))
             except Exception:
-                items = []
-            if items:
-                heads = build_toc_heads(z, items, posixpath.dirname(pkg["ncx_path"]), order)
-                if heads:
-                    kind = "ncx"
+                ncx_items = []
+        # nav 残缺（合集只写一册 / 只写一层，条目远少于 ncx）时改用 ncx
+        if nav_items and ncx_items and len(ncx_items) >= 8 and len(ncx_items) >= 2 * len(nav_items):
+            nav_items = []
+        if nav_items and len(nav_items) >= 2:
+            heads = build_toc_heads(z, nav_items, posixpath.dirname(pkg["nav_path"]), order)
+            if heads:
+                kind = "nav"
+        if not heads and ncx_items:
+            heads = build_toc_heads(z, ncx_items, posixpath.dirname(pkg["ncx_path"]), order)
+            if heads:
+                kind = "ncx"
         if heads:
             raws = {}
             for di, href in enumerate(order):
@@ -1303,8 +1339,12 @@ def load_epub_toc(path):
                     continue
                 raws[di] = raw
                 cache[di] = html_text(raw)
+            toc_heads = list(heads)
             if kind in ("nav", "ncx"):
-                heads = _merge_toc_headings(heads, pkg["title"], raws, cache)
+                try:
+                    heads = _merge_toc_headings(heads, pkg["title"], raws, cache)
+                except Exception:
+                    heads = toc_heads
         else:
             # 3) 兜底：正文标题
             prev_doc = None
@@ -1327,7 +1367,8 @@ def load_epub_toc(path):
         if not heads:
             return None
         return {"order": order, "heads": heads, "cache": cache,
-                "title": pkg["title"], "path": path, "from": kind}
+                "title": pkg["title"], "path": path, "from": kind,
+                "toc_heads": toc_heads if toc_heads is not None else list(heads)}
     finally:
         z.close()
 
