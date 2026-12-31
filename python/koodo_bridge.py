@@ -737,6 +737,10 @@ def inspect_files(vault, st):
         if re.search(rf"^{locked_key}:\s*true", txt, re.M):
             out["locked"] += 1
             continue
+        if isinstance(info, dict) and info.get("edited"):
+            # 追加过新条目的手改文件：内容与机器生成不同，仍算手改（不会被整篇覆盖）
+            out["edited"] += 1
+            continue
         prev = info.get("hash") if isinstance(info, dict) else ""
         if prev and sha1_text(txt) != prev:
             out["edited"] += 1
@@ -1130,8 +1134,8 @@ def cmd_job(args, cfg):
         bname = (ent.get("name") or names.get(bk) or (meta.get(bk) or {}).get("name") or "未命名")
         names[bk] = bname
         res = {"key": bk, "name": bname, "target": ent.get("target") or "",
-               "status": "ok", "created": [], "updated": [], "unchanged": 0,
-               "locked": [], "edited": [], "existing": [], "errors": [],
+               "status": "ok", "created": [], "updated": [], "appended": [], "appended_notes": 0,
+               "unchanged": 0, "locked": [], "edited": [], "existing": [], "errors": [],
                "obsolete_removed": [], "obsolete_kept": [], "files": []}
         plan = {}
         try:
@@ -1230,6 +1234,7 @@ def cmd_job(args, cfg):
                 old = _read_text(fpath)
                 prev = old_files.get(n.file) or {}
                 prev_hash = prev.get("hash") if isinstance(prev, dict) else None
+                prev_edited = bool(prev.get("edited")) if isinstance(prev, dict) else False
                 new_hash = sha1_text(content)
                 status = ""
                 if old is None:
@@ -1240,56 +1245,92 @@ def cmd_job(args, cfg):
                     status = "unchanged"
                 elif force_all:
                     status = "updated"
-                elif prev_hash and sha1_text(old) == prev_hash:
+                elif prev_hash and sha1_text(old) == prev_hash and not prev_edited:
                     status = "updated"
-                elif prev_hash:
+                elif prev_hash or prev_edited:
                     status = "edited"
                 else:
                     status = "existing"
 
-                will_write = status in ("created", "updated")
-                if dry and will_write:
-                    res.setdefault("would-" + status, []).append(n.file)
-                elif status == "created":
-                    res["created"].append(n.file)
-                elif status == "updated":
-                    res["updated"].append(n.file)
-                elif status == "unchanged":
-                    res["unchanged"] += 1
-                elif status == "locked":
-                    res["locked"].append(n.file)
-                elif status == "edited":
-                    res["edited"].append(n.file)
-                elif status == "existing":
-                    res["existing"].append(n.file)
-
-                if will_write and not dry:
+                # 手改文件 + Koodo 新增标注：只把新条目插到对应位置，不动已有文字
+                appended_text, appended_count = None, 0
+                if status == "edited" and bool(cfg2.get("append_to_edited", True)) and old is not None:
                     try:
-                        _atomic_write(fpath, content)
+                        blocks = K.subtree_record_blocks(n, cfg_local, n.level)
+                        prev_keys = prev.get("keys") if isinstance(prev, dict) and isinstance(prev.get("keys"), list) else None
+                        merged_text, added = K.merge_new_blocks(old, blocks, prev_keys, cfg_local)
+                        if added > 0:
+                            appended_text, appended_count = merged_text, added
                     except Exception as e:
-                        status = "error"
+                        res["errors"].append(f"append {n.file}: {e}")
+
+                outcome = "appended" if appended_text is not None else status
+                if not dry and outcome in ("created", "updated", "appended"):
+                    try:
+                        _atomic_write(fpath, appended_text if outcome == "appended" else content)
+                        if outcome == "appended":
+                            new_hash = sha1_text(appended_text)
+                    except Exception as e:
                         res["errors"].append(f"{n.file}: {e}")
-                res["files"].append({"file": n.file, "status": ("would-" + status) if dry and will_write else status,
-                                     "notes": count})
+                        outcome = "error"
+
+                if dry:
+                    if outcome in ("created", "updated"):
+                        res.setdefault("would-" + outcome, []).append(n.file)
+                    elif outcome == "appended":
+                        res.setdefault("would-appended", []).append(n.file)
+                        res["appended_notes"] = res.get("appended_notes", 0) + appended_count
+                    elif outcome in ("locked", "edited", "existing"):
+                        res[outcome].append(n.file)
+                else:
+                    if outcome in ("created", "updated", "appended"):
+                        res[outcome].append(n.file)
+                        if outcome == "appended":
+                            res["appended_notes"] = res.get("appended_notes", 0) + appended_count
+                    elif outcome in ("locked", "edited", "existing"):
+                        res[outcome].append(n.file)
+                res["files"].append({
+                    "file": n.file,
+                    "status": ("would-" + outcome) if dry and outcome in ("created", "updated", "appended") else outcome,
+                    "notes": count,
+                    "appended": appended_count if outcome == "appended" else 0,
+                })
                 totals["files"] += 1
-                if status in ("created", "updated"):
-                    totals["created" if status == "created" else "updated"] += 1
+
+                file_keys = _keys_under(n)
+                if outcome in ("created", "updated", "appended"):
+                    if outcome == "created":
+                        totals["created"] += 1
+                    elif outcome == "updated":
+                        totals["updated"] += 1
+                    else:
+                        totals["appended"] += 1
+                        totals["appended_notes"] += appended_count
                     if not dry:
-                        new_files[n.file] = {"hash": new_hash, "notes": count}
-                        for k in _keys_under(n):
+                        if outcome == "appended":
+                            new_files[n.file] = {"hash": new_hash, "notes": count, "keys": file_keys, "edited": True}
+                        else:
+                            new_files[n.file] = {"hash": new_hash, "notes": count, "keys": file_keys}
+                        for k in file_keys:
                             key_file[k] = n.file
-                elif status == "unchanged":
+                elif outcome == "unchanged":
                     totals["unchanged"] += 1
                     if not dry:
-                        new_files[n.file] = {"hash": new_hash, "notes": count}
-                        for k in _keys_under(n):
+                        new_files[n.file] = {"hash": new_hash, "notes": count, "keys": file_keys}
+                        for k in file_keys:
                             key_file[k] = n.file
-                elif status in ("locked", "edited", "existing"):
-                    totals[status] += 1
-                    if not dry and same_target and isinstance(prev, dict) and prev:
-                        # 保留旧的保护基线，不让手改/锁定文件下次被误覆盖
-                        new_files[n.file] = prev
-                elif status == "error":
+                elif outcome in ("locked", "edited", "existing"):
+                    totals[outcome] += 1
+                    if not dry and same_target:
+                        if isinstance(prev, dict) and prev:
+                            kept = dict(prev)
+                            kept["keys"] = sorted(set(list(prev.get("keys") or []) + file_keys))
+                            if outcome == "edited":
+                                kept["edited"] = True
+                            new_files[n.file] = kept
+                        for k in file_keys:
+                            key_file[k] = n.file
+                elif outcome == "error":
                     totals["errors"] += 1
 
             # 旧文件清理 / 预览（只清机器生成且内容未被改动的）

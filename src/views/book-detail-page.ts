@@ -452,6 +452,7 @@ export class BookDetailPage {
     const groups: Array<{ key: MessageKey; items: string[]; cls: string }> = [
       { key: 'detail.create', items: b['would-created'] || b.created || [], cls: 'is-create' },
       { key: 'detail.update', items: b['would-updated'] || b.updated || [], cls: 'is-update' },
+      { key: 'detail.append', items: b['would-appended'] || b.appended || [], cls: 'is-update' },
       { key: 'detail.edited', items: b.edited || [], cls: 'is-edited' },
       { key: 'detail.locked', items: b.locked || [], cls: 'is-locked' },
       { key: 'detail.existing', items: b.existing || [], cls: 'is-existing' },

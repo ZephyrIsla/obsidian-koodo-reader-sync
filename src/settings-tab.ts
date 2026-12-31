@@ -280,6 +280,26 @@ export class KoodoSyncSettingTab extends PluginSettingTab {
       });
 
     new Setting(containerEl)
+      .setName(t('settings.noteBlankLine.name'))
+      .setDesc(t('settings.noteBlankLine.desc'))
+      .addToggle((tg) => {
+        tg.setValue(s.noteBlankLine).onChange(async (v) => {
+          s.noteBlankLine = v;
+          await plugin.saveSettings();
+        });
+      });
+
+    new Setting(containerEl)
+      .setName(t('settings.appendToEdited.name'))
+      .setDesc(t('settings.appendToEdited.desc'))
+      .addToggle((tg) => {
+        tg.setValue(s.appendToEdited).onChange(async (v) => {
+          s.appendToEdited = v;
+          await plugin.saveSettings();
+        });
+      });
+
+    new Setting(containerEl)
       .setName(t('settings.trashMode.name'))
       .setDesc(t('settings.trashMode.desc'))
       .addDropdown((dd) => {

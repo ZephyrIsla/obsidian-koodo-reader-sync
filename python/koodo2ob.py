@@ -136,6 +136,12 @@ DEFAULT_CONFIG = {
     "soft_wrap": True,            # 保留原文换行（软换行，不拆段）
     "escape_leading": True,       # 行首 - # 1. 自动加反斜杠
     "para_gap": 1,                # 段落之间空几行
+    # 引文与批注之间是否空一行（默认关：引文和批注紧挨着，同一段落，块 ID 落在批注末尾；
+    # 开启：引文与批注分开两段，块 ID 落在引文末尾）
+    "note_blank_line": False,
+    # 手改过的文件：Koodo 新增标注时只把新增条目插到原文对应位置（前后块 ID 之间 / 所在小标题末尾 / 文末），
+    # 不覆盖已有文字（默认开）
+    "append_to_edited": True,
     # 每条标注末尾写 ^k-<key> 块 ID（编辑视图默认用 CSS 隐藏）：
     # 用于面板「跳转到笔记对应段落」和「复制块链接 / 块引用」；关掉后这些功能无法精确定位
     "block_ids": True,
@@ -1803,104 +1809,352 @@ def block_id_for(key):
     return ("k-" + s) if s else ""
 
 
+def _render_root_block(rec, kids, cfg):
+    """渲染一条 root 标注（连同二次高亮 kids）为一段文本。
+
+    返回 (text, count, tags, copies)。
+    - text 不含与其他标注之间的空行（调用方按 para_gap 用空行连接各段）
+    - 块 ID（^k-<noteKey>）位置：必须是段落末尾、下一行是空行，否则在 Obsidian 里失效：
+      * 引文和批注之间空行关闭（默认）：引文 + 批注同一段落，块 ID 加在最后（批注末尾；无批注则引文末尾）
+      * 引文和批注之间空行开启：引文是独立段落，块 ID 加在引文末尾（备注没有单独 key）
+    """
+    gap = max(0, int(cfg.get("para_gap", 1)))
+    note_blank = bool(cfg.get("note_blank_line", False))
+    preset = cfg.get("_preset") or cfg.get("tag_preset", "semantic")
+    names = cfg["tag_presets"].get(preset, {})
+    use_ids = bool(cfg.get("block_ids", True))
+
+    raw_text = (rec.get("text") or "").strip()
+    body = wrap_highlights(raw_text, kids, cfg) if raw_text else ""
+    if body and cfg.get("escape_leading", True):
+        body = escape_block_starts(body)
+
+    tags = []
+    if cfg.get("keep_koodo_tags", True):
+        for t in split_tags(rec.get("tag") or ""):
+            for pre in cfg.get("koodo_tag_strip") or []:
+                if pre and t.startswith(pre):
+                    t = t[len(pre):]
+            t = make_tag(t)
+            if t and t not in tags:
+                tags.append(t)
+    ctag = names.get(rec["color"], "")
+    if ctag:
+        tags = ([ctag] + tags) if cfg.get("tag_order") == "color_first" else (tags + [ctag])
+
+    bid = block_id_for(rec.get("key") or "")
+    id_tok = ("^" + bid) if (use_ids and bid) else ""
+
+    notes = []
+    if rec.get("notes"):
+        notes.append(rec["notes"])
+    for kid in sorted(kids, key=lambda r: r["start"]):
+        if kid.get("notes"):
+            notes.append(kid["notes"])
+
+    # 复制文本（跟随正文组装：原文 → 空行 / 换行 → note_prefix + 批注）
+    parts = []
+    if raw_text:
+        parts.append(raw_text)
+    for n in notes:
+        parts.append(str(cfg.get("note_prefix") or "") + str(n))
+    copy_sep = ("\n" * (gap + 1)) if note_blank else "\n"
+    copy_text = copy_sep.join(parts)
+    all_keys = [rec.get("key") or ""] + [k.get("key") or "" for k in kids]
+    copies = {}
+    for k in all_keys:
+        if k:
+            copies[k] = {"rootKey": rec.get("key") or "", "blockId": id_tok, "rawId": bid if id_tok else "", "text": copy_text}
+
+    tag_str = " ".join("#" + t for t in tags)
+    text = ""
+    count = 0
+    if body and notes:
+        # 孤立的二次高亮（父段没导出来）：整段包成高亮
+        if rec["style"] == "underline" and not rec["tag"]:
+            emo = cfg["underline_emoji"].get(rec["color"], "")
+            if not body.startswith("==") and not body.startswith("<mark>"):
+                body = mark_wrap(f"{emo}{body}", cfg)
+        body_line = body + ((" " + tag_str) if tags else "")
+        note_lines = [str(cfg.get("note_prefix") or "") + n for n in notes]
+        if note_blank:
+            # 引文独立成段：块 ID 在引文末尾；批注另起段（不重复写 ID）
+            if id_tok:
+                body_line = body_line.rstrip() + " " + id_tok
+            text = ("\n" * (gap + 1)).join([body_line] + note_lines)
+        else:
+            # 引文 + 批注同一段落（紧挨着）：块 ID 在整段末尾（批注末尾）
+            if id_tok:
+                note_lines[-1] = note_lines[-1].rstrip() + " " + id_tok
+            text = "\n".join([body_line] + note_lines)
+        count = 1
+    elif body:
+        if rec["style"] == "underline" and not rec["tag"]:
+            emo = cfg["underline_emoji"].get(rec["color"], "")
+            if not body.startswith("==") and not body.startswith("<mark>"):
+                body = mark_wrap(f"{emo}{body}", cfg)
+        line = body + ((" " + tag_str) if tags else "")
+        if id_tok:
+            line = line.rstrip() + " " + id_tok
+        text = line
+        count = 1
+    elif notes:
+        if tags:
+            notes[0] = notes[0] + " " + tag_str
+        note_lines = [str(cfg.get("note_prefix") or "") + n for n in notes]
+        if id_tok:
+            note_lines[-1] = note_lines[-1].rstrip() + " " + id_tok
+        sep = ("\n" * (gap + 1)) if gap > 0 else "\n"
+        text = sep.join(note_lines)
+        count = 1
+    return text, count, tags, copies
+
+
 def render_records_ex(recs, cfg):
     """渲染标注段落。返回 (正文, 条数, 出现的标签, per_key 信息)。
 
     per_key 信息：{key: {"rootKey", "blockId": "^k-…" 或 "", "text": 复制用纯文本}}
-    - 一条 root 标注（及其二次高亮 kids）对应一个块 ID，挂在正文段末尾（只有批注时挂在最后一条批注末尾）
-    - text 是面板「复制文本」用的纯文本：跟随正文组装——高亮原文（不带标签/转义/高亮壳）、
-      然后按 para_gap 的空行数接上每条批注（带 note_prefix），不写死格式
     """
     roots, children = build_tree(recs)
     roots.sort(key=lambda r: (r["start"], r["end"]))
     gap = max(0, int(cfg.get("para_gap", 1)))
-    preset = cfg.get("_preset") or cfg.get("tag_preset", "semantic")
-    names = cfg["tag_presets"].get(preset, {})
-    out, count, seen_tags = [], 0, []
-    copies = {}
-    use_ids = bool(cfg.get("block_ids", True))
-
+    out, count, seen_tags, copies = [], 0, [], {}
     for rec in roots:
         kids = children.get(rec["key"], [])
-        raw_text = (rec.get("text") or "").strip()
-        body = wrap_highlights(raw_text, kids, cfg) if raw_text else ""
-        if body and cfg.get("escape_leading", True):
-            body = escape_block_starts(body)
-
-        tags = []
-        if cfg.get("keep_koodo_tags", True):
-            for t in split_tags(rec.get("tag") or ""):
-                for pre in cfg.get("koodo_tag_strip") or []:
-                    if pre and t.startswith(pre):
-                        t = t[len(pre):]
-                t = make_tag(t)
-                if t and t not in tags:
-                    tags.append(t)
-        ctag = names.get(rec["color"], "")
-        if ctag:
-            tags = ([ctag] + tags) if cfg.get("tag_order") == "color_first" else (tags + [ctag])
-
-        bid = block_id_for(rec.get("key") or "")
-        id_tok = ("^" + bid) if (use_ids and bid) else ""
-
-        notes = []
-        if rec.get("notes"):
-            notes.append(rec["notes"])
-        for kid in sorted(kids, key=lambda r: r["start"]):
-            if kid.get("notes"):
-                notes.append(kid["notes"])
-
-        # 复制文本（跟随正文：原文 → para_gap 个空行 → note_prefix + 批注），必须在 tags 拼接前取
-        parts = []
-        if raw_text:
-            parts.append(raw_text)
-        for n in notes:
-            parts.append(str(cfg.get("note_prefix") or "") + str(n))
-        copy_text = ("\n" * (gap + 1)).join(parts)
-        all_keys = [rec.get("key") or ""] + [k.get("key") or "" for k in kids]
-        for k in all_keys:
-            if k:
-                copies[k] = {"rootKey": rec.get("key") or "", "blockId": id_tok, "rawId": bid if id_tok else "", "text": copy_text}
-
-        if body:
-            # 孤立的二次高亮（父段没导出来）：整段包成高亮，别让它变成普通正文
-            if rec["style"] == "underline" and not rec["tag"]:
-                emo = cfg["underline_emoji"].get(rec["color"], "")
-                if not body.startswith("==") and not body.startswith("<mark>"):
-                    body = mark_wrap(f"{emo}{body}", cfg)
-            if tags:
-                body = body + " " + " ".join("#" + t for t in tags)
-                for t in tags:
-                    if t not in seen_tags:
-                        seen_tags.append(t)
-            if id_tok:
-                body = body + " " + id_tok
-            out.append(body)
-            out.extend([""] * gap)
-            count += 1
-
-        if notes and not body and tags:
-            # 没有划线原文、只有批注：标签跟批注同一行，别丢
-            first = cfg["note_prefix"] + notes[0] + " " + " ".join("#" + t for t in tags)
-            notes[0] = first[len(cfg["note_prefix"]):]
-        for idx, n in enumerate(notes):
-            line = cfg["note_prefix"] + n
-            if id_tok and not body and idx == len(notes) - 1:
-                line = line.rstrip() + " " + id_tok
-            out.append(line)
-            out.extend([""] * gap)
-        if notes and not body:
-            count += 1
-            for t in tags:
-                if t not in seen_tags:
-                    seen_tags.append(t)
-
-    return "\n".join(out).rstrip(), count, seen_tags, copies
+        text, c, tags, cp = _render_root_block(rec, kids, cfg)
+        copies.update(cp)
+        if not text:
+            continue
+        out.append(text)
+        count += c
+        for t in tags:
+            if t not in seen_tags:
+                seen_tags.append(t)
+    return ("\n" * (gap + 1)).join(out).rstrip(), count, seen_tags, copies
 
 
 def render_records(recs, cfg):
     body, count, tags, _copies = render_records_ex(recs, cfg)
     return body, count, tags
+
+
+def subtree_record_blocks(node, cfg, base_level, chain=None):
+    """文件内按阅读顺序的单条标注块列表（手改文件追加新条目时按块 ID 定位插入点用）。
+
+    每块: {"rootKey", "keys": [root + kids], "text", "headings": [所在小标题链], "sig": 文本签名}
+    - text 与生成完整文件时该条渲染的内容完全一致（用同一个 _render_root_block），不含小节标题
+    - headings 是合并进本文件的小节标题链（subtree_blocks 会为这些小节输出 `#` 标题）；文件顶层内容的 headings 为空
+    """
+    chain = list(chain or [])
+    out = []
+    if node.recs:
+        roots, children = build_tree(node.recs)
+        roots.sort(key=lambda r: (r["start"], r["end"]))
+        for rec in roots:
+            kids = children.get(rec["key"], [])
+            text, _c, _tags, _cp = _render_root_block(rec, kids, cfg)
+            if not text:
+                continue
+            sig_src = (rec.get("text") or "").strip()
+            if not sig_src:
+                notes = []
+                if rec.get("notes"):
+                    notes.append(str(rec["notes"]))
+                for kid in sorted(kids, key=lambda r: r["start"]):
+                    if kid.get("notes"):
+                        notes.append(str(kid["notes"]))
+                sig_src = " ".join(notes)
+            out.append({
+                "rootKey": rec.get("key") or "",
+                "keys": [rec.get("key") or ""] + [k.get("key") or "" for k in kids],
+                "text": text,
+                "headings": list(chain),
+                "sig": _toc_norm(sig_src)[:24] if sig_src else "",
+            })
+    for ch in node.children:
+        if ch.file or not ch.has_recs:
+            continue
+        inner = subtree_record_blocks(ch, cfg, base_level, chain + [ch.title])
+        if inner:
+            out.extend(inner)
+    return out
+
+
+def _id_token_for(root_key):
+    bid = block_id_for(root_key or "")
+    return ("^" + bid) if bid else ""
+
+
+def _id_re(token):
+    return re.compile(r"(?<![A-Za-z0-9-])" + re.escape(token) + r"(?![A-Za-z0-9-])")
+
+
+def _token_line_indexes(lines, token):
+    pat = _id_re(token)
+    return [i for i, ln in enumerate(lines) if pat.search(ln)]
+
+
+def _find_seq_lines(lines, seq):
+    """在 lines 里从后往前找连续出现的 seq，返回其行号列表 [start..end]；找不到返回 []"""
+    if not seq or len(seq) > len(lines):
+        return []
+    for st in range(len(lines) - len(seq), -1, -1):
+        if all(lines[st + k] == seq[k] for k in range(len(seq))):
+            return list(range(st, st + len(seq)))
+    return []
+
+
+def _trim_blank_tail(seq):
+    out = list(seq)
+    while out and not out[-1].strip():
+        out.pop()
+    return out
+
+
+def _trim_blank_head(seq):
+    out = list(seq)
+    while out and not out[0].strip():
+        out.pop(0)
+    return out
+
+
+def _heading_re():
+    return re.compile(r"^(#{1,6})\s+(.+?)\s*#*\s*$")
+
+
+def _find_heading_section(lines, headings):
+    """在 lines 里找标题链里最深的那个小标题（标题文字归一化比较），返回 (标题行, 该节结束行) 或 None"""
+    hre = _heading_re()
+    for title in reversed(list(headings or [])):
+        want = _toc_norm(title or "")
+        if not want:
+            continue
+        found = None
+        lvl = 0
+        for i, ln in enumerate(lines):
+            m = hre.match(ln)
+            if not m:
+                continue
+            if _toc_norm(m.group(2)) == want:
+                found = i
+                lvl = len(m.group(1))
+        if found is None:
+            continue
+        end = len(lines)
+        for k in range(found + 1, len(lines)):
+            m = hre.match(lines[k])
+            if m and len(m.group(1)) <= lvl:
+                end = k
+                break
+        return found, end
+    return None
+
+
+def merge_new_blocks(old_text, blocks, prev_keys, cfg):
+    """手改过的文件里只追加「新增」标注块，不动已有文字。
+
+    old_text: 磁盘上的手改文件内容（\\n 归一）
+    blocks:   subtree_record_blocks 的结果（文件内全部单条标注块，按生成顺序）
+    prev_keys: 上次同步记录里该文件包含的 key 列表（set/list）；None = 旧版 state 没记 keys
+    cfg:      引擎配置（block_ids / para_gap 等）
+
+    规则：
+    - 已经能在 old_text 里找到该块块 ID（^k-rootKey）的 → 已有，不动；
+    - prev_keys 存在时：只有 rootKey 不在 prev_keys 里的才是 Koodo 新增（用户手动删掉的旧块不会补回）；
+    - prev_keys 不存在（旧 state）时：块 ID 不在文件里 且 文本签名（归一化前 24 字）也不在文件里 → 视为新增，避免重复追加；
+    - 插入位置：优先找生成顺序里前一个 / 后一个「文件里认得出块 ID」的块，插在两者之间
+      （前块块 ID 行之后、后块所在段落之前）；找不到任何锚点 → 若所属小标题在文件里存在则追加到该标题节末尾，
+      否则追加到文末。两条都找不到（如文件根本没有块 ID）也走这个兜底。
+    返回 (新文本, 追加条数)。
+    """
+    if not old_text or not blocks:
+        return old_text, 0
+    gap = max(1, int(cfg.get("para_gap", 1)))
+    legacy = prev_keys is None
+    prev_set = set(prev_keys or [])
+    trailing_nl = old_text.endswith("\n")
+    lines = old_text[:-1].split("\n") if trailing_nl else old_text.split("\n")
+
+    old_norm = _toc_norm(old_text) if legacy else ""
+    token_present = {}
+    for b in blocks:
+        tok = _id_token_for(b.get("rootKey"))
+        token_present[b.get("rootKey")] = bool(tok) and bool(_id_re(tok).search(old_text))
+
+    new_flags = []
+    for b in blocks:
+        rk = b.get("rootKey")
+        if token_present.get(rk):
+            new_flags.append(False)
+            continue
+        if not legacy:
+            new_flags.append(rk not in prev_set)
+        else:
+            sig = b.get("sig") or ""
+            sig_seen = bool(sig) and len(sig) >= 4 and sig in old_norm
+            new_flags.append(not sig_seen)
+
+    appended = 0
+    for i, b in enumerate(blocks):
+        if not new_flags[i]:
+            continue
+        block_lines = [ln for ln in (b.get("text") or "").split("\n")]
+        if not block_lines:
+            continue
+        # 当前 lines 里每个块块 ID 所在行（含本次/之前刚插入的新块）
+        token_lines = {}
+        for j, bb in enumerate(blocks):
+            tok = _id_token_for(bb.get("rootKey"))
+            ls = _token_line_indexes(lines, tok) if tok else []
+            if not ls and j < i and new_flags[j]:
+                # 关掉块 ID 时新块没有可用锚点：按块文本精确找已插入的位置，保证多条连续追加顺序不乱
+                ls = _find_seq_lines(lines, (bb.get("text") or "").split("\n"))
+            if ls:
+                token_lines[j] = ls
+        prev_idx = None
+        for j in range(i - 1, -1, -1):
+            if j in token_lines:
+                prev_idx = j
+                break
+        next_idx = None
+        for j in range(i + 1, len(blocks)):
+            if j in token_lines:
+                next_idx = j
+                break
+
+        if prev_idx is not None:
+            L = token_lines[prev_idx][-1]
+            # 块 ID 行后如果还紧跟着用户续写的非空行（同一段落），插到那一整段之后，别把用户段落切断
+            while L + 1 < len(lines) and lines[L + 1].strip():
+                L += 1
+            rest = _trim_blank_head(lines[L + 1:])
+            lines = lines[:L + 1] + [""] * gap + block_lines + ([""] * gap + rest if rest else [])
+        elif next_idx is not None:
+            first = token_lines[next_idx][0]
+            start = first
+            while start > 0 and lines[start - 1].strip():
+                start -= 1
+            head = _trim_blank_tail(lines[:start])
+            rest = _trim_blank_head(lines[start:])
+            lines = head + ([""] * gap if head else []) + block_lines + ([""] * gap + rest if rest else [])
+        else:
+            sec = _find_heading_section(lines, b.get("headings") or [])
+            if sec is not None:
+                _h, end = sec
+                head = _trim_blank_tail(lines[:end])
+                rest = _trim_blank_head(lines[end:])
+                lines = head + ([""] * gap if head else []) + block_lines + ([""] * gap + rest if rest else [])
+            else:
+                head = _trim_blank_tail(lines)
+                lines = head + ([""] * gap if head else []) + block_lines
+        appended += 1
+
+    if not appended:
+        return old_text, 0
+    out = "\n".join(lines)
+    if trailing_nl or not out.endswith("\n"):
+        out = out.rstrip("\n") + "\n"
+    return out, appended
 
 
 def subtree_blocks(node, cfg, base_level):

@@ -44,6 +44,10 @@ export interface KoodoSyncSettings {
   createEmptyLeaf: boolean;
   /** 每条标注末尾写 ^k-<key> 块 ID（用于跳转到笔记对应段落 / 复制块链接与块引用）；默认开 */
   blockIds: boolean;
+  /** 引文和笔记之间空一行（默认关：紧挨着同一段落，块 ID 在笔记末尾；开：分两段，块 ID 在引文末尾） */
+  noteBlankLine: boolean;
+  /** 手改过的文件：Koodo 有新内容时只追加新增条目、不覆盖已有文字（默认开） */
+  appendToEdited: boolean;
   /** 复制块链接的别名模式；默认 'book-file-heading'（书名-文件名-最近的父标题） */
   linkAliasMode: LinkAliasMode;
   /** 文件名是否替换原书序列名并加编号前缀（默认开；关掉用原书标题、不加编号） */
@@ -76,6 +80,8 @@ export const DEFAULT_SETTINGS: KoodoSyncSettings = {
   createEmptyConnector: true,
   createEmptyLeaf: false,
   blockIds: true,
+  noteBlankLine: false,
+  appendToEdited: true,
   linkAliasMode: 'book-file-heading',
   filenameNumbering: true,
   trashMode: 'recycle',
@@ -159,6 +165,8 @@ export function normalizeSettings(raw: any): KoodoSyncSettings {
           : true,
     createEmptyLeaf: r.createEmptyLeaf !== undefined ? !!r.createEmptyLeaf : !!r.createEmpty,
     blockIds: r.blockIds === undefined ? true : !!r.blockIds,
+    noteBlankLine: !!r.noteBlankLine,
+    appendToEdited: r.appendToEdited === undefined ? true : !!r.appendToEdited,
     linkAliasMode:
       r.linkAliasMode === 'none' || r.linkAliasMode === 'file-heading' || r.linkAliasMode === 'heading'
         ? r.linkAliasMode

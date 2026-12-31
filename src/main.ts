@@ -390,6 +390,7 @@ export default class KoodoSyncPlugin extends Plugin {
     let s = this.t('sync.result', {
       created: t.created || 0,
       updated: t.updated || 0,
+      appended: t.appended || 0,
       unchanged: t.unchanged || 0,
       edited: t.edited || 0,
       locked: t.locked || 0,

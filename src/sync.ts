@@ -31,6 +31,8 @@ export interface JobBookReport {
   unchanged: number;
   locked: string[];
   edited: string[];
+  appended?: string[];
+  appended_notes?: number;
   existing: string[];
   errors: string[];
   obsolete_removed: string[];
