@@ -1074,6 +1074,9 @@
   gap: 6px;
   margin-top: -2px;
 }
+.koodo-note-actions {
+  gap: 4px;
+}
 .koodo-note-actions .koodo-icon-btn {
   width: 25px;
   height: 25px;
@@ -1082,6 +1085,17 @@
 }
 .koodo-note-actions .koodo-icon-btn:hover {
   color: var(--text-normal);
+}
+.koodo-note-actions .koodo-icon-btn .koodo-btn-svg,
+.koodo-icon-btn .koodo-btn-svg {
+  width: 14px;
+  height: 14px;
+  display: block;
+  flex: 0 0 auto;
+}
+.koodo-note-actions .koodo-icon-btn .koodo-btn-svg-line {
+  width: 16px;
+  height: 16px;
 }
 .koodo-notes-load-more {
   display: flex;
@@ -1335,4 +1349,18 @@
   gap: 8px;
   justify-content: center;
   margin-top: 12px;
+}
+
+
+/* ---------------- block ids: hidden in editor until cursor is on that line ---------------- */
+/* 每条标注末尾的 ^k-… 块 ID 在阅读视图本来就不显示；编辑 / 实时预览里默认隐藏，光标所在的当前行才淡显 */
+.markdown-source-view.mod-cm6 .cm-blockid {
+  opacity: 0;
+  transition: opacity 0.12s ease;
+}
+.markdown-source-view.mod-cm6 .cm-active .cm-blockid {
+  opacity: 0.55;
+}
+.markdown-source-view.mod-cm6 .cm-line:hover .cm-blockid {
+  opacity: 0.55;
 }

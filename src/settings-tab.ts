@@ -230,6 +230,16 @@ export class KoodoSyncSettingTab extends PluginSettingTab {
     new Setting(containerEl).setName(t('settings.sync.heading')).setHeading();
 
     new Setting(containerEl)
+      .setName(t('settings.blockIds.name'))
+      .setDesc(t('settings.blockIds.desc'))
+      .addToggle((tg) => {
+        tg.setValue(s.blockIds).onChange(async (v) => {
+          s.blockIds = v;
+          await plugin.saveSettings();
+        });
+      });
+
+    new Setting(containerEl)
       .setName(t('settings.createEmptyConnector.name'))
       .setDesc(t('settings.createEmptyConnector.desc'))
       .addToggle((tg) => {

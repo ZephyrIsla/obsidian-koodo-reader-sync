@@ -238,6 +238,7 @@ export class KoodoBridge {
       depth: s.depth,
       create_empty_connector: s.createEmptyConnector,
       create_empty_leaf: s.createEmptyLeaf,
+      block_ids: s.blockIds,
       tag_preset: s.tagPreset,
       tag_presets: s.tagPresets,
     };

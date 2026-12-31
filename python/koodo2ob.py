@@ -126,6 +126,9 @@ DEFAULT_CONFIG = {
     "soft_wrap": True,            # 保留原文换行（软换行，不拆段）
     "escape_leading": True,       # 行首 - # 1. 自动加反斜杠
     "para_gap": 1,                # 段落之间空几行
+    # 每条标注末尾写 ^k-<key> 块 ID（编辑视图默认用 CSS 隐藏）：
+    # 用于面板「跳转到笔记对应段落」和「复制块链接 / 块引用」；关掉后这些功能无法精确定位
+    "block_ids": True,
     "locked_key": "koodo_locked", # frontmatter 里写 xxx: true 就跳过这一章
 }
 
@@ -1100,13 +1103,28 @@ def wrap_highlights(text, kids, cfg):
 
 # ---------------------------------------------------------------- 渲染
 
-def render_records(recs, cfg):
+def block_id_for(key):
+    """一条标注的确定性块 ID（Obsidian 块 ID 只允许字母、数字、连字符）：k-<noteKey>。"""
+    s = re.sub(r"[^A-Za-z0-9-]", "-", str(key or "")).strip("-")
+    return ("k-" + s) if s else ""
+
+
+def render_records_ex(recs, cfg):
+    """渲染标注段落。返回 (正文, 条数, 出现的标签, per_key 信息)。
+
+    per_key 信息：{key: {"rootKey", "blockId": "^k-…" 或 "", "text": 复制用纯文本}}
+    - 一条 root 标注（及其二次高亮 kids）对应一个块 ID，挂在正文段末尾（只有批注时挂在最后一条批注末尾）
+    - text 是面板「复制文本」用的纯文本：跟随正文组装——高亮原文（不带标签/转义/高亮壳）、
+      然后按 para_gap 的空行数接上每条批注（带 note_prefix），不写死格式
+    """
     roots, children = build_tree(recs)
     roots.sort(key=lambda r: (r["start"], r["end"]))
     gap = max(0, int(cfg.get("para_gap", 1)))
     preset = cfg.get("_preset") or cfg.get("tag_preset", "semantic")
     names = cfg["tag_presets"].get(preset, {})
     out, count, seen_tags = [], 0, []
+    copies = {}
+    use_ids = bool(cfg.get("block_ids", True))
 
     for rec in roots:
         kids = children.get(rec["key"], [])
@@ -1128,6 +1146,28 @@ def render_records(recs, cfg):
         if ctag:
             tags = ([ctag] + tags) if cfg.get("tag_order") == "color_first" else (tags + [ctag])
 
+        bid = block_id_for(rec.get("key") or "")
+        id_tok = ("^" + bid) if (use_ids and bid) else ""
+
+        notes = []
+        if rec.get("notes"):
+            notes.append(rec["notes"])
+        for kid in sorted(kids, key=lambda r: r["start"]):
+            if kid.get("notes"):
+                notes.append(kid["notes"])
+
+        # 复制文本（跟随正文：原文 → para_gap 个空行 → note_prefix + 批注），必须在 tags 拼接前取
+        parts = []
+        if raw_text:
+            parts.append(raw_text)
+        for n in notes:
+            parts.append(str(cfg.get("note_prefix") or "") + str(n))
+        copy_text = ("\n" * (gap + 1)).join(parts)
+        all_keys = [rec.get("key") or ""] + [k.get("key") or "" for k in kids]
+        for k in all_keys:
+            if k:
+                copies[k] = {"rootKey": rec.get("key") or "", "blockId": id_tok, "rawId": bid if id_tok else "", "text": copy_text}
+
         if body:
             # 孤立的二次高亮（父段没导出来）：整段包成高亮，别让它变成普通正文
             if rec["style"] == "underline" and not rec["tag"]:
@@ -1139,22 +1179,21 @@ def render_records(recs, cfg):
                 for t in tags:
                     if t not in seen_tags:
                         seen_tags.append(t)
+            if id_tok:
+                body = body + " " + id_tok
             out.append(body)
             out.extend([""] * gap)
             count += 1
 
-        notes = []
-        if rec.get("notes"):
-            notes.append(rec["notes"])
-        for kid in sorted(kids, key=lambda r: r["start"]):
-            if kid.get("notes"):
-                notes.append(kid["notes"])
         if notes and not body and tags:
             # 没有划线原文、只有批注：标签跟批注同一行，别丢
             first = cfg["note_prefix"] + notes[0] + " " + " ".join("#" + t for t in tags)
             notes[0] = first[len(cfg["note_prefix"]):]
-        for n in notes:
-            out.append(cfg["note_prefix"] + n)
+        for idx, n in enumerate(notes):
+            line = cfg["note_prefix"] + n
+            if id_tok and not body and idx == len(notes) - 1:
+                line = line.rstrip() + " " + id_tok
+            out.append(line)
             out.extend([""] * gap)
         if notes and not body:
             count += 1
@@ -1162,7 +1201,12 @@ def render_records(recs, cfg):
                 if t not in seen_tags:
                     seen_tags.append(t)
 
-    return "\n".join(out).rstrip(), count, seen_tags
+    return "\n".join(out).rstrip(), count, seen_tags, copies
+
+
+def render_records(recs, cfg):
+    body, count, tags, _copies = render_records_ex(recs, cfg)
+    return body, count, tags
 
 
 def subtree_blocks(node, cfg, base_level):

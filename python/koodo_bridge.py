@@ -1298,16 +1298,66 @@ def cmd_job(args, cfg):
     return report
 
 
+def _root_for_key(recs, key):
+    """找到包含 key 的 root 标注（key 本身是 root，或者是它的二次高亮 kids）。"""
+    if not recs:
+        return None, []
+    roots, children = K.build_tree(recs)
+    for r in roots:
+        if r.get("key") == key:
+            return r, children.get(r.get("key"), [])
+        for kid in children.get(r.get("key"), []):
+            if kid.get("key") == key:
+                return r, children.get(r.get("key"), [])
+    return None, []
+
+
 def cmd_locate(args, cfg):
+    """查一条标注的位置信息，用于面板：跳转到生成笔记对应段落 / 复制块链接 / 复制块引用 / 复制文本。
+
+    返回：
+      bookKey / target / file: 这条标注落在哪个生成文件（state.key_file；没有说明该书还没同步）
+      blockId: 形如 "^k-<key>" 的块 ID（引擎 block_ids 开启时才有），hasBlock: 目标文件里是否真的写着它
+      copyText: 纯文本（跟随正文组装：高亮原文 + para_gap 空行 + note_prefix + 批注）
+    """
     if not args.key:
         raise ValueError("--locate 需要 --key <noteKey>")
+    paths = locate_paths(args, cfg)
     state = read_state(args.state or "")
-    for bk, st in (state.get("books") or {}).items():
+    bk, file_name, target = "", "", ""
+    for bkey, st in (state.get("books") or {}).items():
         kf = st.get("key_file") or {}
         if args.key in kf:
-            return {"ok": True, "bookKey": bk, "target": st.get("target") or "",
-                    "file": kf[args.key], "key": args.key}
-    return {"ok": True, "bookKey": "", "file": "", "key": args.key}
+            bk = bkey
+            file_name = kf[args.key]
+            target = st.get("target") or ""
+            break
+    if bk:
+        recs = load_records_db(paths, bk)
+    else:
+        # 还没同步过这本书：仍然要能复制文本，所以去全库找一下（按 bookKey 过滤后再建树）
+        all_recs = load_records_db(paths, None)
+        hit = next((r for r in all_recs if r.get("key") == args.key), None)
+        if hit:
+            bk = str(hit.get("bookKey") or "")
+            recs = [r for r in all_recs if str(r.get("bookKey") or "") == bk]
+        else:
+            recs = []
+    root, kids = _root_for_key(recs, args.key)
+    if root is None:
+        return {"ok": True, "key": args.key, "rootKey": "", "bookKey": bk, "target": "",
+                "file": "", "blockId": "", "hasBlock": False, "copyText": ""}
+    _body, _cnt, _tags, copies = K.render_records_ex([root] + kids, cfg)
+    info = copies.get(args.key) or copies.get(root.get("key")) or {}
+    block_id = info.get("blockId") or ""
+    has_block = False
+    if file_name and target and block_id:
+        fp = os.path.join(cfg.get("vault") or "", target.replace("\\", "/"), file_name)
+        txt = _read_text(fp) or ""
+        has_block = (" " + block_id) in txt or txt.rstrip().endswith(block_id)
+    return {"ok": True, "key": args.key, "rootKey": root.get("key") or "", "bookKey": bk,
+            "target": target, "file": file_name, "blockId": block_id, "hasBlock": has_block,
+            "copyText": info.get("text") or ""}
 
 
 # ---------------------------------------------------------------- main

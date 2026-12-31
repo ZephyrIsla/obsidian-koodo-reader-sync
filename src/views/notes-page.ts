@@ -1,5 +1,6 @@
 import { Notice } from 'obsidian';
 import type KoodoSyncPlugin from '../main';
+import type { LocateResult } from '../main';
 import type { MessageKey } from '../i18n';
 import { visibleBooks, type ShelfCatalog } from '../shelf/data';
 import {
@@ -15,6 +16,12 @@ import {
   type NotesData,
   type TagState,
 } from '../notes/data';
+
+const LINK_SVG = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" fill="currentColor" class="koodo-btn-svg" aria-hidden="true"><path d="M256,1C115.068,1,1,115.049,1,256c0,140.932,114.049,255,255,255c140.932,0,255-114.049,255-255 C511,115.068,396.951,1,256,1z M256,481C131.935,481,31,380.065,31,256S131.935,31,256,31s225,100.935,225,225 S380.065,481,256,481z"/><path d="M370.904,137.56c-28.268-28.269-74.262-28.267-102.529,0l-45.963,45.962c-6.875,6.875-12.065,14.805-15.596,23.268 c-8.661,3.629-16.611,8.939-23.295,15.623l-45.962,45.963c-28.268,28.268-28.268,74.262,0,102.529 c1.816,1.24,19.667,24.739,54.801,24.737c18.563-0.002,37.133-7.069,51.265-21.201l45.963-45.962 c6.876-6.875,12.065-14.805,15.596-23.268c8.661-3.629,16.61-8.939,23.295-15.623l45.962-45.963 c28.268-28.268,28.268-74.262,0-102.529L370.904,137.56z M353.228,222.412l-43.358,43.358 c-4.382-27.631-22.314-41.346-23.818-43.358c-5.857-5.857-15.355-5.857-21.213,0c-5.858,5.857-5.858,15.355,0,21.213l3.536,3.536 c16.607,16.607,16.611,43.493,0,60.104l-45.963,45.962c-16.57,16.57-43.533,16.57-60.104,0l-3.536-3.536 c-16.57-16.57-16.57-43.533,0-60.104l43.358-43.358c4.382,27.631,22.314,41.346,23.818,43.358c5.857,5.857,15.355,5.857,21.213,0 c5.858-5.857,5.858-15.355,0-21.213c-1.3-1.809-15.983-12.292-15.983-33.589c0-11.352,4.42-22.024,12.447-30.052l45.963-45.962 c16.57-16.57,43.533-16.57,60.104,0l3.536,3.536C369.798,178.879,369.798,205.842,353.228,222.412z"/></svg>';
+
+const LINK_REF_SVG = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" fill="currentColor" class="koodo-btn-svg" aria-hidden="true"><path d="M349.657,158.808c-16.564-16.564-43.517-16.564-60.082,0l-45.946,45.945c-8.024,8.024-12.443,18.693-12.443,30.041 c0,21.402,14.619,31.687,15.978,33.577c5.856,5.855,5.856,15.35,0,21.205c-5.855,5.855-15.35,5.855-21.205,0 c-1.507-2.016-19.428-15.709-23.809-43.343l-43.342,43.343c-16.564,16.564-16.564,43.517,0,60.082l3.535,3.535 c16.564,16.564,43.517,16.564,60.082,0l45.946-45.945c8.024-8.024,12.443-18.693,12.443-30.041 c0-21.402-14.619-31.687-15.978-33.577c-5.856-5.855-5.856-15.35,0-21.205c5.855-5.855,15.35-5.855,21.205,0 c1.507,2.016,19.428,15.709,23.809,43.343l43.342-43.343c16.564-16.564,16.564-43.517,0-60.082L349.657,158.808z"/><path d="M256,1.093C115.12,1.093,1.093,115.1,1.093,256C1.093,396.88,115.1,510.907,256,510.907 c140.88,0,254.907-114.007,254.907-254.907C510.907,115.12,396.9,1.093,256,1.093z M374.397,243.63l-45.945,45.946 c-6.682,6.681-14.628,11.989-23.286,15.617c-3.529,8.46-8.717,16.387-15.59,23.26l-45.946,45.945 c-28.254,28.254-74.23,28.262-102.492,0l-3.535-3.535c-28.257-28.257-28.257-74.235,0-102.492l45.945-45.946 c6.682-6.681,14.628-11.99,23.286-15.617c3.529-8.46,8.717-16.386,15.59-23.259l45.946-45.945 c28.257-28.256,74.235-28.258,102.492,0l3.535,3.535C402.655,169.395,402.655,215.372,374.397,243.63z"/></svg>';
+
+const FILE_SYMLINK_SVG = '<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-file-symlink koodo-btn-svg koodo-btn-svg-line" aria-hidden="true"><path d="M4 11V4a2 2 0 0 1 2-2h8a2.4 2.4 0 0 1 1.706.706l3.588 3.588A2.4 2.4 0 0 1 20 8v12a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2v-3a2 2 0 0 1 2-2h7"/><path d="M14 2v5a1 1 0 0 0 1 1h5"/><path d="m10 18 3-3-3-3"/></svg>';
 
 const INFO_SVG =
   '<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-info preview-icon"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4"/><path d="M12 8h.01"/></svg>';
@@ -495,6 +502,87 @@ export class NotesPage {
     this.loadMoreEl = btn;
   }
 
+  // ------------------------------------------------------------ 卡片动作（块链接 / 跳转 / 复制文本）
+
+  private async locateNote(n: NoteItem, btn?: HTMLButtonElement): Promise<LocateResult | null> {
+    if (btn) btn.disabled = true;
+    try {
+      return await this.plugin.locateNote(n.key);
+    } catch (e) {
+      new Notice(this.plugin.describeError(e), 6000);
+      return null;
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  }
+
+  /** 块链接 `[[路径#^k-key]]` / 块引用 `![[路径#^k-key]]`（路径为库内相对路径，不含 .md） */
+  private noteLink(loc: LocateResult, embed: boolean): string {
+    const target = String(loc.target || '').replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+    const file = String(loc.file || '').replace(/\.md$/i, '');
+    if (!target || !file || !loc.blockId) return '';
+    return `${embed ? '!' : ''}[[${target}/${file}#${loc.blockId}]]`;
+  }
+
+  private async copyToClipboard(text: string, okKey: MessageKey): Promise<void> {
+    try {
+      const clip = (navigator as any)?.clipboard;
+      if (clip && typeof clip.writeText === 'function') await clip.writeText(text);
+    } catch (e) {
+      // 剪贴板不可用也照样提示（和之前的复制按钮行为一致）
+    }
+    new Notice(this.t(okKey), 3000);
+  }
+
+  private async copyBlockLink(n: NoteItem, embed: boolean, btn?: HTMLButtonElement): Promise<void> {
+    const loc = await this.locateNote(n, btn);
+    if (!loc) return;
+    if (!loc.file) {
+      new Notice(this.t('notes.notImported'), 5000);
+      return;
+    }
+    if (!loc.blockId || !loc.hasBlock) {
+      new Notice(this.t('notes.needResync'), 6000);
+      return;
+    }
+    const link = this.noteLink(loc, embed);
+    if (!link) {
+      new Notice(this.t('notes.needResync'), 6000);
+      return;
+    }
+    await this.copyToClipboard(link, embed ? 'notes.copiedRef' : 'notes.copiedLink');
+  }
+
+  /** 跳转到生成的笔记：有块 ID 就开在新标签并定位到那一段；旧文件没有块 ID 则只打开文件并提示重新同步 */
+  private async jumpToNote(n: NoteItem, btn?: HTMLButtonElement): Promise<void> {
+    const loc = await this.locateNote(n, btn);
+    if (!loc) return;
+    const target = String(loc.target || '').replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+    if (!loc.file || !target) {
+      new Notice(this.t('notes.notImported'), 5000);
+      return;
+    }
+    const base = `${target}/${loc.file}`;
+    if (loc.blockId && loc.hasBlock) {
+      await this.plugin.openVaultLink(`${base}#${loc.blockId}`);
+      return;
+    }
+    await this.plugin.openVaultLink(base);
+    new Notice(this.t('notes.openedWithoutBlock'), 6000);
+  }
+
+  /** 复制文本：由桥接按正文同一套规则组装（高亮原文 + para_gap 空行 + note_prefix + 批注），前端不写死 */
+  private async copyNoteText(n: NoteItem, btn?: HTMLButtonElement): Promise<void> {
+    const loc = await this.locateNote(n, btn);
+    if (!loc) return;
+    const text = String(loc.copyText || '');
+    if (!text) {
+      new Notice(this.t('notes.copyEmpty'), 4000);
+      return;
+    }
+    await this.copyToClipboard(text, 'notes.copiedText');
+  }
+
   private buildCard(n: NoteItem): HTMLElement {
     const presetMap = this.presetMap();
     const sem = semanticTagOf(n, presetMap);
@@ -528,37 +616,41 @@ export class NotesPage {
     const cite = this.t('notes.citation', { book: n.bookName, chapter: n.chapter });
     card.createDiv({ cls: 'koodo-note-citation', text: cite, attr: { title: cite } });
 
+    // 按钮顺序：复制块链接 / 复制块引用 / 跳转到笔记（对应内容）/ 在 Koodo Reader 中打开 / 复制文本
     const actions = card.createDiv({ cls: 'koodo-note-actions' });
-    const openBtn = actions.createEl('button', {
-      cls: 'koodo-icon-btn koodo-note-open',
-      text: '↗',
-      attr: { type: 'button', title: this.t('shelf.menu.openKoodo'), 'aria-label': this.t('shelf.menu.openKoodo') },
+    const addBtn = (cls: string, title: string, svg?: string, text?: string): HTMLButtonElement => {
+      const b = actions.createEl('button', {
+        cls: 'koodo-icon-btn ' + cls,
+        attr: { type: 'button', title, 'aria-label': title },
+      });
+      if (svg) b.innerHTML = svg;
+      else b.setText(text || '');
+      return b;
+    };
+    const linkBtn = addBtn('koodo-note-blink', this.t('notes.copyBlockLink'), LINK_SVG);
+    linkBtn.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      void this.copyBlockLink(n, false, linkBtn);
     });
+    const refBtn = addBtn('koodo-note-bref', this.t('notes.copyBlockRef'), LINK_REF_SVG);
+    refBtn.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      void this.copyBlockLink(n, true, refBtn);
+    });
+    const jumpBtn = addBtn('koodo-note-jump', this.t('notes.jumpToNote'), FILE_SYMLINK_SVG);
+    jumpBtn.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      void this.jumpToNote(n, jumpBtn);
+    });
+    const openBtn = addBtn('koodo-note-open', this.t('shelf.menu.openKoodo'), undefined, '↗');
     openBtn.addEventListener('click', (ev) => {
       ev.stopPropagation();
       window.open('koodo-reader://open-note?noteKey=' + encodeURIComponent(n.key), '_blank');
     });
-    const copyBtn = actions.createEl('button', {
-      cls: 'koodo-icon-btn koodo-note-copy',
-      text: '⧉',
-      attr: { type: 'button', title: this.t('notes.copyLink'), 'aria-label': this.t('notes.copyLink') },
-    });
+    const copyBtn = addBtn('koodo-note-copytext', this.t('notes.copyText'), undefined, '⧉');
     copyBtn.addEventListener('click', (ev) => {
       ev.stopPropagation();
-      const link = 'koodo-reader://open-note?noteKey=' + n.key;
-      try {
-        const clip = (navigator as any)?.clipboard;
-        if (clip && typeof clip.writeText === 'function') {
-          void clip.writeText(link).then(
-            () => new Notice(this.t('notes.copied'), 3000),
-            () => new Notice(this.t('notes.copied'), 3000)
-          );
-        } else {
-          new Notice(this.t('notes.copied'), 3000);
-        }
-      } catch (e) {
-        new Notice(this.t('notes.copied'), 3000);
-      }
+      void this.copyNoteText(n, copyBtn);
     });
     return card;
   }

@@ -27,6 +27,23 @@ interface SyncPlan {
   prefixName?: string;
 }
 
+export interface LocateResult {
+  ok: boolean;
+  key: string;
+  rootKey?: string;
+  bookKey: string;
+  /** 生成文件所在目录（库内相对路径） */
+  target: string;
+  /** 生成文件名（带 .md）；空 = 这本书还没同步过 */
+  file: string;
+  /** "^k-<key>"；块 ID 关闭或找不到 root 时为空串 */
+  blockId: string;
+  /** 目标文件里是否真的写着这个块 ID（旧文件 / 手改跳过为 false） */
+  hasBlock: boolean;
+  /** 复制文本：跟随正文组装（原文 + para_gap 空行 + note_prefix + 批注） */
+  copyText: string;
+}
+
 export interface DetailInfo {
   /** 笔记里 up 写的链接目标（原样） */
   link: string;
@@ -247,6 +264,13 @@ export default class KoodoSyncPlugin extends Plugin {
   async fetchNotes(): Promise<NotesData> {
     const raw = await this.bridge.call<any>(['--notes'], { timeoutMs: 120000 });
     return normalizeNotesResponse(raw);
+  }
+
+  /** 一条标注的定位信息：落在哪个生成文件 / 块 ID / 是否已写入 / 复制用纯文本 */
+  async locateNote(key: string): Promise<LocateResult> {
+    return await this.bridge.call<LocateResult>(['--locate', '--key', key, '--state', this.statePath()], {
+      timeoutMs: 120000,
+    });
   }
 
   /** 单本书的目录树（含每节高亮/批注数与 state 里保存的颗粒度计划） */

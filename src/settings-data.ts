@@ -38,6 +38,8 @@ export interface KoodoSyncSettings {
   createEmptyConnector: boolean;
   /** 无子节点且无内容的空章节：是否也建空文件 */
   createEmptyLeaf: boolean;
+  /** 每条标注末尾写 ^k-<key> 块 ID（用于跳转到笔记对应段落 / 复制块链接与块引用）；默认开 */
+  blockIds: boolean;
   tagPreset: string;
   tagPresets: TagPresets;
   autoSync: boolean;
@@ -63,6 +65,7 @@ export const DEFAULT_SETTINGS: KoodoSyncSettings = {
   depth: 1,
   createEmptyConnector: false,
   createEmptyLeaf: false,
+  blockIds: true,
   tagPreset: 'semantic',
   tagPresets: DEFAULT_TAG_PRESETS,
   autoSync: false,
@@ -137,6 +140,7 @@ export function normalizeSettings(raw: any): KoodoSyncSettings {
     depth,
     createEmptyConnector: r.createEmptyConnector !== undefined ? !!r.createEmptyConnector : !!r.createEmpty,
     createEmptyLeaf: r.createEmptyLeaf !== undefined ? !!r.createEmptyLeaf : !!r.createEmpty,
+    blockIds: r.blockIds === undefined ? true : !!r.blockIds,
     tagPreset: preset,
     tagPresets: presets,
     autoSync: !!r.autoSync,

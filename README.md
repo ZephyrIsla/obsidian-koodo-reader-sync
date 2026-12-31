@@ -7,8 +7,8 @@
 - ✅ M0 工程化：TypeScript + esbuild 源码构建、i18n、Calibre/Koodo 自动探测、设置页、Python 内核内嵌分发
 - ✅ M1 最小可用：命令面板手动同步（全部书籍 / 当前书籍）、增量与手改保护、结果通知
 - ✅ M2 书架：主工作区独立标签页，封面 / 卡片 / 列表三视图，导航（全部图书 / 我的笔记 / 我的高亮 / 我的书架）、搜索 / 状态筛选 / 排序（字段 + 升序/降序）、单本导入 + 多选 / 全选批量导入、封面 Blob URL（不复制进库）、在 Koodo 中打开、打开 Detail / 索引页、状态栏同步时间
-- ✅ M3：Koodo 风格我的高亮 / 我的笔记页；单书详情页（可折叠目录树 + 每节高亮/批注数 + 颗粒度三态 + 手动勾选 + 导入前预览确认）；按书保存颗粒度计划；面板点条目跳转待做
-- ⏳ M3 剩余（面板点条目 `--locate` 定位生成文件）、M4 自动同步、M5 其余细节、M6 发布、M7 与 Book Meta 联动
+- ✅ M3：Koodo 风格我的高亮 / 我的笔记页；单书详情页（可折叠目录树 + 每节高亮/批注数 + 颗粒度三态 + 手动勾选 + 导入前预览确认）；按书保存颗粒度计划；每条标注写入确定性块 ID（`^k-<noteKey>`，默认生成、编辑视图隐藏），卡片五按钮（复制块链接 / 复制块引用 / 跳转到笔记对应段落 / 在 Koodo 中打开 / 复制文本）
+- ⏳ M4 自动同步、M5 其余细节、M6 发布、M7 与 Book Meta 联动
 
 ## 使用（开发版）
 
@@ -34,7 +34,8 @@
    - 标签筛选固定两行，标签名完全跟随设置、不写死：**语义标签**（上，按 Koodo 背景高亮红 / 黄 / 绿 / 蓝顺序展示，标签名取当前标签预设，前面带对应颜色圆点）和 **Koodo标签**（下，取 Koodo 的 `noteTags` 与条目上出现过的标签）；每行 label 后都有 `|` 分隔线，右侧有信息图标可悬停查看筛选规则。
    - 标签交互仿 Obsidian 标签面板：**点一次包含，再点排除，第三次清除**；同一组内多个“包含”满足任一即可（OR），任何一个“排除”命中都会过滤掉（排除优先）；语义标签组与 Koodo 标签组同时生效（AND）。
    - 进入页面时左侧自动弹出 **图书筛选面板**（宽 200px）：顶部是「全部高亮」/「全部笔记」，下面竖排当前视图里有条目的书名与条数，顺序跟随书架全局排序（字段 + 升序/降序）；可用工具栏 **按图书筛选** 按钮收起 / 展开。
-   - 卡片默认按时间倒序（与 Koodo 一致），显示时间、高亮正文 / 批注、来源《书名》章节、语义标签与 Koodo 标签徽章；有语义标签时卡片按设置里的颜色渲染左侧色条与轻微底色（跟随配置，不写死）；两列错落排列（瀑布流，短卡片不会留下大空位，长短有区分度）；右下角按钮在 Koodo 中打开该条（`open-note?noteKey=`）或复制链接；每页 24 条，滚动到底或点「加载更多」继续加载。
+   - 卡片默认按时间倒序（与 Koodo 一致），显示时间、高亮正文 / 批注、来源《书名》章节、语义标签与 Koodo 标签徽章；有语义标签时卡片按设置里的颜色渲染左侧色条与轻微底色（跟随配置，不写死）；两列错落排列（瀑布流，短卡片不会留下大空位，长短有区分度）；每页 24 条，滚动到底或点「加载更多」继续加载。
+   - 卡片右下角五个按钮，顺序固定：**复制块链接**（`[[章节笔记#^k-key]]`）/ **复制块引用**（`![[章节笔记#^k-key]]`，嵌入引用）/ **跳转到笔记（对应内容）**（在新标签打开生成的章节笔记并定位到该条标注所在段落）/ **在 Koodo Reader 中打开**（`open-note?noteKey=`，会改 Koodo 阅读进度）/ **复制文本**（纯文本：高亮就是原文；笔记按正文同一套规则组装——引文原文 + `para_gap` 个空行 + `note_prefix` + 批注，跟随正文不写死）。还没导入过的书：前两个复制与跳转只提示未导入，复制文本仍可用；已导入但文件是旧版（无块 ID）时跳转会打开文件并提示重新同步。
 
 > 层级（`up` 属性）在 Obsidian 里由 Breadcrumbs 插件呈现；按章节拆出的笔记，其顶层 `up` 指向 `{up_dir}/<书名>` 索引页（默认 `Learning/B.Books Details/<书名>`）。
 
@@ -54,6 +55,7 @@
   ```
   可用占位符：`{parent}` 父笔记（章=书名）、`{book}` / `{bookKey}` / `{chapter}` / `{title}` / `{num}` / `{level}` / `{index}` / `{count}` 条数 / `{tags}` / `{file}`、`{jumplink}`（Koodo `open-note?noteKey=…`，取该文件范围第一条高亮/标注的 key）、`{noteKey}` / `{highlight_key}` / `{highlightKey}`（同一个 key，取阅读顺序第一条有文本的高亮）、`{date}`（最新阅读日，默认）、`{date_latest}`（同 `{date}`）、`{date_earliest}`（最早阅读日）、`{today}` 生成当天、`{booklink}` 原书链接。`{jumplink}` / `{highlight_key}` 为空时含该占位符的 frontmatter 行会整行省略；frontmatter 里可以随意加属性和占位符。
 - 文件名默认 `{num} {chapter}.md`；正文每条标注按 `tag_presets` 颜色映射加标签，颜色/标签名改设置即跟随。
+- 块 ID：默认（设置项 `blockIds`，默认开）每条标注的高亮段末尾写一个 `^k-<noteKey>`（在 `#标签` 之后；只有批注没有划线文本时写在最后一条批注末尾），noteKey 是 Koodo 的毫秒时间戳，跨同步稳定。阅读视图不显示；编辑 / 实时预览里由插件 `styles.css` 默认透明，光标移到该行（或悬停）才淡显。关掉后新同步的笔记不再写入块 ID（已有 ID 不自动删除，手改保护的文件仍会被跳过），此时「跳转到笔记」只打开文件、「复制块链接 / 引用」不可用。旧版本生成的笔记需重新同步一次才会有块 ID。
 - 颜色 → 标签由预设决定，默认两套：`semantic`（Reasoning / Concept / Example / Claim）与 `color`（`c/yellow` 等嵌套标签）；同时自动重写库里的 CSS 片段 `.obsidian/snippets/koodo-高亮.css`（`AUTO-TAGS` 块）。
 - 增量：`state.json` 记录每本书的标注指纹与每个生成文件的内容 hash；内容没变不写盘；文件被手改则跳过并标记；frontmatter 写 `koodo_locked: true` 永不覆盖；颗粒度改变后废弃的机器生成文件移到 `<vault>/.trash/koodo-sync/`。
 - 模板：默认模板随插件自动释放到库根目录 `<vault>/Koodo Reader Sync/template.md`（只创建，不覆盖用户改过的文件），生成的笔记内容完全跟随该文件；也可以在设置/配置里用 `template_path` 指定别的位置。
@@ -84,7 +86,7 @@ obsidian-plugin/
    ├─ template.ts                 模板文件自动释放到 <vault>/Koodo Reader Sync/template.md（不覆盖）
    ├─ templates/template.md       默认笔记模板（构建时嵌入 main.js）
    ├─ views/shelf-view.ts         书架 ItemView（标签页）：侧栏 + 工具栏 + 三视图 + 批量条 + 菜单 + 详情页接入
-   ├─ views/notes-page.ts         我的高亮 / 我的笔记 页面：工具栏 + 两行标签筛选 + 图书筛选面板 + 双列错落卡片
+   ├─ views/notes-page.ts         我的高亮 / 我的笔记 页面：工具栏 + 两行标签筛选 + 图书筛选面板 + 双列错落卡片 + 五按钮（块链接/块引用/跳转/ Koodo /复制文本）
    ├─ views/book-detail-page.ts   单书详情页：目录树 + 颗粒度三态 + 手动勾选 + 预览/确认导入
    ├─ i18n/                       en.ts（键源头）/ zh-cn.ts（缺键编译失败）/ index.ts
    └─ types.d.ts                  virtual:python:* 声明
@@ -110,7 +112,8 @@ npm run typecheck
 2. `--catalog [--state state.json]`：有标注的书列表（真实数据 43 本 / 7487 条）；带 `--state` 时顺带比对每个生成文件的内容 hash，返回 `editedFiles` / `missingFiles` / `lockedFiles`（书架「已手改」依据）。`progress` 为 0–100 的两位小数（来自 localStorage 里的 `recordLocation`）；`shelfOrder` 按 Koodo 的 `sortedShelfList` 顺序。
 3. `--notes`：全部高亮与批注（`kind: highlight` 对应 `notes=''`，`kind: note` 对应有批注；`annotation` 跳过），带 `bookName` / `chapter` / `color` / Koodo `tags` / `noteType`，并返回 `koodoTags`（`noteTags` 配置 + 出现过的标签）。
 4. `--job <job.json>`：按 `outDir` 计算每本书输出目录，默认颗粒度写入；返回逐文件结果与总计。
-5. 插件把 Notice 摘要展示给用户，错误写入控制台。
+5. `--locate --key <noteKey> [--state state.json]`：查一条标注的位置：`target` / `file`（来自 state 的 `key_file`；这本书没同步过则空）、`blockId`（`^k-…`）、`hasBlock`（目标文件里是否真的写着它）、`copyText`（复制文本，由引擎用与正文相同的 `para_gap` / `note_prefix` 组装）；未同步的书也会返回 `copyText`（全库查找）。
+6. 插件把 Notice 摘要展示给用户，错误写入控制台。
 
 ## 设置项（data.json）
 
@@ -123,6 +126,7 @@ npm run typecheck
 | `depth` | 默认拆到第几级标题（1–6） |
 | `createEmptyConnector` | 无内容但有子节点的连接章节是否也生成只有 frontmatter 的文件（默认 `false`；旧 `createEmpty` 会同时打开两者） |
 | `createEmptyLeaf` | 无子节点且无内容的空章节是否也生成只有 frontmatter 的文件（默认 `false`） |
+| `blockIds` | 每条标注末尾写 `^k-<noteKey>` 块 ID（默认 `true`；用于跳转到笔记对应段落 / 复制块链接与引用；关闭后果见上） |
 | `tagPreset` / `tagPresets` | 默认预设名 + 预映射表（`#RRGGBB` → 标签，ASCII） |
 | `autoSync` / `syncIntervalValue` / `syncIntervalUnit` | 自动同步开关与间隔（M4 接入轮询，目前先保存） |
 | `shelfView` | 书架上次使用的视图：`cover` / `card` / `list` |
@@ -136,17 +140,17 @@ npm run typecheck
 - 仅桌面端（需要 Calibre / Node 文件系统）。
 - PDF 只有带内嵌书签且能提取到文字的才有层级；纯扫描件 / 漫画按 Koodo 章节兜底。
 - 「同步当前书籍」以当前笔记所在的书名文件夹匹配，不依赖 frontmatter。
-- 按章节拆分后若同一本书前后想要不同颗粒度，后续在 M3 支持按书配置；自动同步建议这类用户关闭。
+- 按章节拆分后同一本书前后想要不同颗粒度，在详情页的颗粒度三态里按书保存 `plan`；这类书自动同步建议关闭。
 - 书架只展示有高亮 / 笔记的书（Koodo 全库里 0 标注的书不进书架）；「我的书架」只列至少有 1 本带标注书的 Koodo 书架。
 - 书架不支持收藏，所以没有「我的喜爱」。
 - 高亮 / 笔记页标签是 Obsidian 式三态：包含（组内 OR）、排除（一票否决）、清除；语义标签组 + Koodo 标签组同时生效（AND）；搜索 / 标签 / 图书筛选可叠加。筛选规则也写在工具栏信息图标悬浮提示里。
 - 详情页的「手动勾选」父节点自动补上；两个空文件开关默认关闭（只影响最终内容为空的节点）。
-- 高亮 / 笔记卡片上的操作目前是在 Koodo 中打开或复制链接；点击条目定位到已生成章节笔记文件（`--locate`）还没做。
+- 块 ID 只在（重新）同步且设置 `blockIds` 开启时写入：旧版本生成的笔记、被手改跳过或 `koodo_locked` 的文件没有块 ID，跳转只打开文件，「复制块链接 / 引用」会提示需重新同步；纯批注（无划线文本）条目的块 ID 落在批注末尾，跳转会定位到批注。
 - 模板默认放在库根目录 `Koodo Reader Sync/template.md`；插件更新不会覆盖你改过的模板，删掉后下次同步会重新释放默认模板。
 - Koodo 2.5.x 的书架 / 进度来自 Electron localStorage；Koodo 完全没启动过或删掉该目录时会退回旧 `config.json`（可能不完整）。
-- 书架上点卡片本体 = 打开该书的 Detail 页（来自 `up`）；尚无 Detail 页时只提示，不会自动建空页。
+- 书架上点卡片本体 = 进入插件内单书详情页；外部 Detail 页（来自 `up`）在 `…` 菜单「打开 Detail 页」里，尚无 Detail 页时只提示，不会自动建空页。
 - 「已手改」只统计 state hash 与磁盘内容不一致的生成文件；`koodo_locked: true` 的文件单独算「锁定」。
-- 书架按钮会按当前全局默认颗粒度（设置里的「默认拆到第几级」）同步；按书单独设颗粒度在 M3。
+- 书架上的导入按钮按每本书当前保存的颗粒度计划同步（没设过就用设置里的默认层级）。
 
 ## License
 
