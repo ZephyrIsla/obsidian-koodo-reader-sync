@@ -12,6 +12,7 @@ import {
   buildFallbackChapterMap,
   chapterCounts,
   chapterMatchesPath,
+  toggleChapterSelection,
   type ChapterMap,
   type ChapterNode,
 } from '../notes/chapters';
@@ -91,6 +92,7 @@ export class NotesPage {
   private collapsedGroups = new Set<string>();
   private chapterPanelScroll = 0;
   private bookPanelScroll = 0;
+  private stickyParentEl: HTMLElement | null = null;
 
   // 分页状态
   private baseFiltered: NoteItem[] = [];
@@ -160,6 +162,7 @@ export class NotesPage {
     this.cols = [];
     this.colHeights = [];
     this.loadMoreEl = null;
+    this.stickyParentEl = null;
     this.groupStates.clear();
     this.cardQueue = [];
   }
@@ -287,32 +290,6 @@ export class NotesPage {
       void this.load();
     });
 
-    // 搜索框下面、语义标签上面：清除章节筛选 / 清除标签筛选（各清各的，不互相影响；按钮在对应筛选生效时才显示）
-    const clearRow = bar.createDiv({ cls: 'koodo-notes-clear-row' });
-    const clearChapter = clearRow.createEl('button', {
-      cls: 'koodo-btn is-small koodo-notes-clear-chapter',
-      text: this.t('notes.clearChapter'),
-      attr: { type: 'button' },
-    });
-    clearChapter.addEventListener('click', () => {
-      if (!this.chapterSelected.size) return;
-      this.chapterSelected.clear();
-      this.pageCount = 1;
-      this.renderAll();
-    });
-    const clearTags = clearRow.createEl('button', {
-      cls: 'koodo-btn is-small koodo-notes-clear-tags',
-      text: this.t('notes.clearTags'),
-      attr: { type: 'button' },
-    });
-    clearTags.addEventListener('click', () => {
-      if (!this.semanticStates.size && !this.koodoStates.size) return;
-      this.semanticStates.clear();
-      this.koodoStates.clear();
-      this.pageCount = 1;
-      this.renderAll();
-    });
-
     // 标签筛选：两行。语义标签（上） / Koodo标签（下）；每组 label 右侧有 | 分隔线
     // 交互同 Obsidian 标签面板：点一次包含，再点排除，第三次清除
     const tagBar = bar.createDiv({ cls: 'koodo-notes-tagbar' });
@@ -365,6 +342,19 @@ export class NotesPage {
     });
     info.innerHTML = INFO_SVG;
 
+    // 清除标签筛选：放回最右边（只清标签，不动书籍 / 章节 / 搜索；没有标签筛选时不显示）
+    const clearTags = actions.createEl('button', {
+      cls: 'koodo-btn is-small koodo-notes-clear-tags',
+      text: this.t('notes.clearTags'),
+      attr: { type: 'button' },
+    });
+    clearTags.addEventListener('click', () => {
+      if (!this.semanticStates.size && !this.koodoStates.size) return;
+      this.semanticStates.clear();
+      this.koodoStates.clear();
+      this.pageCount = 1;
+      this.renderAll();
+    });
     this.updateClearButtons();
   }
 
@@ -387,12 +377,10 @@ export class NotesPage {
     return next;
   }
 
-  /** 清除章节筛选 / 清除标签筛选两个按钮各自只在对应筛选生效时显示 */
+  /** 清除标签筛选按钮只在有标签筛选生效时显示（章节筛选用章节栏的「全部章节」清除） */
   private updateClearButtons(): void {
     const bar = this.toolbarEl;
     if (!bar) return;
-    const cc = bar.querySelector('.koodo-notes-clear-chapter') as HTMLElement | null;
-    if (cc) cc.toggleClass('is-hidden', this.chapterSelected.size === 0);
     const ct = bar.querySelector('.koodo-notes-clear-tags') as HTMLElement | null;
     if (ct) ct.toggleClass('is-hidden', this.semanticStates.size === 0 && this.koodoStates.size === 0);
     this.updateToolbarButtons();
@@ -550,22 +538,22 @@ export class NotesPage {
     };
     for (const r of map.tree) mark(r);
 
-    const renderNodes = (nodes: ChapterNode[]): void => {
+    const renderNodes = (parentEl: HTMLElement, nodes: ChapterNode[]): void => {
       for (const node of nodes) {
         if (!visible.has(node.path)) continue;
         const selected = this.chapterSelected.has(node.path);
         const kids = node.children.filter((c) => visible.has(c.path));
         const collapsed = this.collapsedChapters.has(node.path);
         const label = this.chapterNodeLabel(node);
-        const row = panel.createDiv({
+        const nodeEl = parentEl.createDiv({ cls: 'koodo-chapter-node' });
+        const row = nodeEl.createDiv({
           cls: 'koodo-chapter-row' + (selected ? ' is-selected' : ''),
-          attr: { 'data-path': node.path, title: label },
+          attr: { 'data-path': node.path, title: label, 'aria-selected': selected ? 'true' : 'false' },
         });
-        row.setAttr('style', `--chapter-level:${Math.max(0, (node.level || 1) - 1)}`);
         if (kids.length) {
           const chev = row.createEl('button', {
-            cls: 'koodo-chapter-chev',
-            text: collapsed ? '▸' : '▾',
+            cls: 'koodo-chapter-chev' + (collapsed ? '' : ' is-open'),
+            text: collapsed ? '›' : '⌄',
             attr: { type: 'button', 'aria-expanded': collapsed ? 'false' : 'true' },
           });
           chev.addEventListener('click', (ev: any) => {
@@ -575,26 +563,22 @@ export class NotesPage {
             this.renderBody();
           });
         } else {
-          row.createSpan({ cls: 'koodo-chapter-chev is-leaf', text: '·' });
+          row.createSpan({ cls: 'koodo-chapter-chev is-leaf' });
         }
-        const cb = row.createEl('input', {
-          cls: 'koodo-chapter-check',
-          attr: { type: 'checkbox', 'aria-label': label },
-        }) as HTMLInputElement;
-        cb.checked = selected;
         row.createSpan({ cls: 'koodo-chapter-name', text: label });
         row.createSpan({ cls: 'koodo-chapter-count', text: String(subtree.get(node.path) || 0) });
         row.addEventListener('click', () => {
-          if (this.chapterSelected.has(node.path)) this.chapterSelected.delete(node.path);
-          else this.chapterSelected.add(node.path);
+          toggleChapterSelection(map, this.chapterSelected, node.path);
           this.pageCount = 1;
           this.renderBody();
-          this.updateClearButtons();
         });
-        if (kids.length && !collapsed) renderNodes(kids);
+        if (kids.length && !collapsed) {
+          const kidsEl = nodeEl.createDiv({ cls: 'koodo-chapter-children' });
+          renderNodes(kidsEl, kids);
+        }
       }
     };
-    renderNodes(map.tree);
+    renderNodes(panel, map.tree);
     return panel;
   }
 
@@ -615,6 +599,7 @@ export class NotesPage {
     this.grouped = false;
     this.groupStates.clear();
     this.cardQueue = [];
+    this.stickyParentEl = null;
     wrap.toggleClass('koodo-notes-mode', true);
     this.updateToolbarButtons();
 
@@ -675,8 +660,10 @@ export class NotesPage {
 
     this.restorePanelScroll(shell);
     this.updateToolbarButtons();
+    this.updateStickyParent();
     scroll.addEventListener('scroll', () => {
       if (!this.scrollEl) return;
+      this.updateStickyParent();
       const el = this.scrollEl;
       if (el.scrollHeight - el.scrollTop - el.clientHeight < 180) {
         this.renderNextPage();
@@ -693,6 +680,7 @@ export class NotesPage {
 
   private renderFlatList(scroll: HTMLElement): void {
     this.grouped = false;
+    this.stickyParentEl = null;
     this.groupStates.clear();
     const grid = scroll.createDiv({ cls: 'koodo-notes-grid' });
     this.gridEl = grid;
@@ -723,6 +711,8 @@ export class NotesPage {
       return a.localeCompare(b);
     });
 
+    const sticky = scroll.createDiv({ cls: 'koodo-sticky-parent is-hidden' });
+    this.stickyParentEl = sticky;
     const groupsEl = scroll.createDiv({ cls: 'koodo-notes-groups' });
     this.groupStates = new Map();
     this.cardQueue = [];
@@ -739,8 +729,8 @@ export class NotesPage {
       });
       const head = section.createDiv({ cls: 'koodo-note-group-head', attr: { title: label } });
       const chev = head.createEl('button', {
-        cls: 'koodo-note-group-chev',
-        text: collapsed ? '▸' : '▾',
+        cls: 'koodo-note-group-chev' + (collapsed ? '' : ' is-open'),
+        text: collapsed ? '›' : '⌄',
         attr: { type: 'button', 'aria-expanded': collapsed ? 'false' : 'true' },
       });
       head.createSpan({ cls: 'koodo-note-group-title', text: label });
@@ -758,12 +748,62 @@ export class NotesPage {
         else this.collapsedGroups.delete(key);
         section.toggleClass('is-collapsed', next);
         body.toggleClass('is-collapsed', next);
-        st.chevron.setText(next ? '▸' : '▾');
+        st.chevron.setText(next ? '›' : '⌄');
+        st.chevron.toggleClass('is-open', !next);
         st.chevron.setAttr('aria-expanded', next ? 'false' : 'true');
+        this.updateStickyParent();
       });
     }
     this.rendered = 0;
     this.renderNextPage();
+  }
+
+  /**
+   * 浏览卡片时：当前所在章节若有父节，把父节名固定显示在卡片区顶部；
+   * 滚到下一个父节（或顶层章节）时换成新的父节 / 消失。
+   */
+  private updateStickyParent(): void {
+    const bar = this.stickyParentEl;
+    const scroll = this.scrollEl;
+    if (!bar || !scroll) return;
+    const map = this.currentChapterMap();
+    if (!map || !this.grouped) {
+      bar.addClass('is-hidden');
+      return;
+    }
+    const sections = Array.from(scroll.querySelectorAll('.koodo-note-group')) as any[];
+    if (!sections.length) {
+      bar.addClass('is-hidden');
+      return;
+    }
+    const top =
+      typeof (scroll as any).getBoundingClientRect === 'function' ? (scroll as any).getBoundingClientRect().top : 0;
+    let current: any = null;
+    for (const sec of sections) {
+      const rect = typeof sec.getBoundingClientRect === 'function' ? sec.getBoundingClientRect() : null;
+      if (!rect || rect.bottom > top + 8) {
+        current = sec;
+        break;
+      }
+    }
+    if (!current) {
+      bar.addClass('is-hidden');
+      return;
+    }
+    const path = String(
+      typeof current.getAttr === 'function' ? current.getAttr('data-chapter') : current.getAttribute('data-chapter') || ''
+    );
+    const node = map.byPath.get(path);
+    const parentPath = node ? node.parentPath : '';
+    const parent = parentPath ? map.byPath.get(parentPath) : undefined;
+    if (!parent) {
+      bar.addClass('is-hidden');
+      return;
+    }
+    const label = this.chapterNodeLabel(parent);
+    bar.setText(label);
+    bar.setAttr('title', label);
+    bar.removeClass('is-hidden');
   }
 
   private buildBookPanel(entries: ReturnType<typeof bookFilterList>): HTMLElement {

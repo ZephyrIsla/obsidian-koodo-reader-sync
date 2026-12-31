@@ -833,18 +833,6 @@
   padding-top: 0;
   padding-bottom: 0;
 }
-.koodo-notes-clear-row {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 8px;
-}
-.koodo-notes-clear-row .koodo-btn {
-  height: 25px;
-  padding: 0 10px;
-  font-size: 12px;
-  line-height: 1;
-}
 .koodo-notes-book-toggle.is-active {
   border-color: var(--interactive-accent);
   color: var(--text-accent);
@@ -1091,13 +1079,21 @@
   font-size: 12px;
   line-height: 1.6;
 }
+.koodo-chapter-node {
+  min-width: 0;
+}
+.koodo-chapter-children {
+  margin-left: 11px;
+  padding-left: 9px;
+  border-left: 1px solid var(--background-modifier-border);
+}
 .koodo-chapter-row {
   display: flex;
   align-items: center;
-  gap: 5px;
-  padding: 5px 6px 5px calc(4px + var(--chapter-level, 0) * 12px);
+  gap: 4px;
+  padding: 4px 6px;
   margin: 1px 0;
-  border-radius: 6px;
+  border-radius: 5px;
   cursor: pointer;
   color: var(--text-normal);
   font-size: 12.5px;
@@ -1108,36 +1104,31 @@
   background: var(--background-modifier-hover);
 }
 .koodo-chapter-row.is-selected {
-  background: var(--background-modifier-active-hover, var(--background-modifier-hover));
+  background: color-mix(in srgb, var(--interactive-accent) 18%, transparent);
   color: var(--text-accent);
   font-weight: 600;
 }
 .koodo-chapter-chev {
-  flex: 0 0 15px;
-  width: 15px;
+  flex: 0 0 16px;
+  width: 16px;
   height: 18px;
   padding: 0;
   border: none;
   background: transparent;
+  box-shadow: none;
   color: var(--text-muted);
-  font-size: 11px;
+  font-size: 15px;
   line-height: 1;
   cursor: pointer;
   display: inline-flex;
   align-items: center;
   justify-content: center;
 }
-.koodo-chapter-chev.is-leaf {
-  opacity: 0.4;
-  cursor: default;
+.koodo-chapter-row:hover .koodo-chapter-chev {
+  color: var(--text-normal);
 }
-.koodo-chapter-check {
-  flex: 0 0 auto;
-  width: 13px;
-  height: 13px;
-  margin: 0;
-  pointer-events: none;
-  accent-color: var(--interactive-accent);
+.koodo-chapter-chev.is-leaf {
+  visibility: hidden;
 }
 .koodo-chapter-name {
   flex: 1 1 auto;
@@ -1179,21 +1170,22 @@
 .koodo-notes-groups {
   display: flex;
   flex-direction: column;
-  gap: 18px;
+  gap: 14px;
 }
 .koodo-note-group {
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 6px;
 }
+/* 右侧卡片分组头：和左侧章节树 / Obsidian 文件树一样的「细箭头 + 无按钮框」风格 */
 .koodo-note-group-head {
   display: flex;
   align-items: center;
-  gap: 8px;
-  padding: 6px 9px;
-  border-radius: 8px;
-  border: 1px solid var(--background-modifier-border);
-  background: var(--background-secondary);
+  gap: 5px;
+  padding: 4px 6px;
+  border-radius: 5px;
+  border: none;
+  background: transparent;
   cursor: pointer;
   user-select: none;
 }
@@ -1207,10 +1199,17 @@
   padding: 0;
   border: none;
   background: transparent;
+  box-shadow: none;
   color: var(--text-muted);
-  font-size: 11px;
+  font-size: 15px;
   line-height: 1;
   cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.koodo-note-group-head:hover .koodo-note-group-chev {
+  color: var(--text-normal);
 }
 .koodo-note-group-title {
   flex: 1 1 auto;
@@ -1227,6 +1226,27 @@
   font-size: 11px;
   color: var(--text-muted);
   font-variant-numeric: tabular-nums;
+}
+.koodo-note-group-body {
+  margin-left: 11px;
+  padding-left: 11px;
+  border-left: 1px solid var(--background-modifier-border);
+}
+.koodo-sticky-parent {
+  position: sticky;
+  top: 0;
+  z-index: 4;
+  margin: -16px -22px 12px -22px;
+  padding: 10px 22px 8px 22px;
+  background: var(--background-primary);
+  border-bottom: 1px solid var(--background-modifier-border);
+  color: var(--text-normal);
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.4;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .koodo-note-group.is-collapsed .koodo-note-group-body,
 .koodo-note-group-body.is-collapsed {
@@ -1434,9 +1454,9 @@
 .koodo-toc-row {
   display: flex;
   align-items: center;
-  gap: 6px;
-  min-height: 28px;
-  padding: 2px 6px 2px calc(6px + var(--toc-level, 0) * 18px);
+  gap: 4px;
+  min-height: 27px;
+  padding: 2px 6px;
   border-radius: 5px;
   color: var(--text-normal);
   font-size: 13px;
@@ -1445,21 +1465,29 @@
   background: var(--background-modifier-hover);
 }
 .koodo-toc-chevron {
-  flex: 0 0 auto;
-  width: 20px;
-  height: 20px;
+  flex: 0 0 16px;
+  width: 16px;
+  height: 18px;
   padding: 0;
   border: none;
   background: transparent;
   color: var(--text-muted);
-  font-size: 12px;
+  font-size: 15px;
   line-height: 1;
   cursor: pointer;
   box-shadow: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
 }
 .koodo-toc-chevron.is-leaf {
-  opacity: 0.35;
+  visibility: hidden;
   cursor: default;
+}
+.koodo-toc-children {
+  margin-left: 9px;
+  padding-left: 9px;
+  border-left: 1px solid var(--background-modifier-border);
 }
 .koodo-toc-title {
   flex: 1 1 auto;
@@ -1654,4 +1682,39 @@
   background: var(--interactive-accent);
   border-color: transparent;
   color: var(--text-on-accent);
+}
+
+
+/* ---------------- tree chevrons: plain file-explorer arrows, never boxed buttons ---------------- */
+.koodo-view.koodo-shelf-view button.koodo-chapter-chev,
+.koodo-view.koodo-shelf-view button.koodo-note-group-chev,
+.koodo-view.koodo-shelf-view button.koodo-toc-chevron {
+  appearance: none;
+  -webkit-appearance: none;
+  background: transparent !important;
+  border: none !important;
+  box-shadow: none !important;
+  min-width: 0;
+  min-height: 0;
+  padding: 0 !important;
+  height: 18px;
+  width: 16px;
+  line-height: 1;
+  color: var(--text-muted);
+  font-size: 15px;
+  font-weight: 400;
+  border-radius: 0;
+}
+.koodo-view.koodo-shelf-view button.koodo-chapter-chev:hover,
+.koodo-view.koodo-shelf-view button.koodo-note-group-chev:hover,
+.koodo-view.koodo-shelf-view button.koodo-toc-chevron:hover {
+  background: transparent !important;
+  color: var(--text-normal);
+}
+.koodo-view.koodo-shelf-view button.koodo-chapter-chev.is-leaf,
+.koodo-view.koodo-shelf-view button.koodo-toc-chevron.is-leaf {
+  visibility: hidden;
+}
+.koodo-status.mod-error {
+  color: var(--text-error);
 }

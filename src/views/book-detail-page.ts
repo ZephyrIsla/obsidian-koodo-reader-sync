@@ -290,12 +290,11 @@ export class BookDetailPage {
     const wrap = createDiv({ cls: 'koodo-toc-node', attr: { 'data-path': n.path } });
     parentEl.appendChild(wrap);
     const row = wrap.createDiv({ cls: 'koodo-toc-row' });
-    row.setAttr('style', `--toc-level:${Math.max(0, (n.level || 1) - 1)}`);
     const hasKids = !!(n.children && n.children.length);
     const collapsed = this.collapsed.has(n.path);
     const chev = row.createEl('button', {
       cls: 'koodo-toc-chevron' + (hasKids ? '' : ' is-leaf'),
-      text: hasKids ? (collapsed ? '▸' : '▾') : '·',
+      text: hasKids ? (collapsed ? '›' : '⌄') : '',
       attr: { type: 'button', title: this.t(collapsed ? 'detail.expand' : 'detail.collapse') },
     });
     if (hasKids) {
@@ -309,7 +308,7 @@ export class BookDetailPage {
         // 必须同时折叠子节点容器（CSS 是 .koodo-toc-children.is-collapsed { display:none }）
         const kidsEl = wrap.querySelector('.koodo-toc-children');
         if (kidsEl) kidsEl.toggleClass('is-collapsed', next);
-        chev.setText(next ? '▸' : '▾');
+        chev.setText(next ? '›' : '⌄');
         chev.setAttr('aria-expanded', next ? 'false' : 'true');
         chev.setAttr('title', this.t(next ? 'detail.expand' : 'detail.collapse'));
       });

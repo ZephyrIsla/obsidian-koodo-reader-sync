@@ -9,6 +9,8 @@ export interface ChapterNode {
   title: string;
   num: string;
   rest: string;
+  /** 父章节点 path（顶层为空字符串） */
+  parentPath: string;
   children: ChapterNode[];
 }
 
@@ -21,7 +23,7 @@ export interface ChapterMap {
   order: string[];
 }
 
-function convertNode(n: TocNode, map: ChapterMap): ChapterNode {
+function convertNode(n: TocNode, map: ChapterMap, parentPath: string): ChapterNode {
   const c: ChapterNode = {
     path: String(n.path || ''),
     idx: Number(n.idx) || map.order.length + 1,
@@ -29,18 +31,19 @@ function convertNode(n: TocNode, map: ChapterMap): ChapterNode {
     title: String(n.title || ''),
     num: String(n.num || ''),
     rest: String(n.rest || ''),
+    parentPath,
     children: [],
   };
   map.byPath.set(c.path, c);
   map.order.push(c.path);
-  c.children = (n.children || []).map((ch) => convertNode(ch, map));
+  c.children = (n.children || []).map((ch) => convertNode(ch, map, c.path));
   return c;
 }
 
 /** 由 --toc 返回的树 + keyPaths 建 ChapterMap */
 export function buildChapterMap(toc: Pick<TocResponse, 'tree' | 'keyPaths'>): ChapterMap {
   const map: ChapterMap = { tree: [], byPath: new Map(), keyPaths: { ...(toc.keyPaths || {}) }, order: [] };
-  map.tree = (toc.tree || []).map((n) => convertNode(n, map));
+  map.tree = (toc.tree || []).map((n) => convertNode(n, map, ''));
   return map;
 }
 
@@ -64,7 +67,7 @@ export function buildFallbackChapterMap(notes: NoteItem[], bookKey: string, unch
   rows.sort((a, b) => a.chapterIndex - b.chapterIndex || a.first - b.first);
   rows.forEach((r, i) => {
     const path = 'c' + i;
-    const node: ChapterNode = { path, idx: i + 1, level: 1, title: r.label, num: '', rest: r.label, children: [] };
+    const node: ChapterNode = { path, idx: i + 1, level: 1, title: r.label, num: '', rest: r.label, parentPath: '', children: [] };
     map.tree.push(node);
     map.byPath.set(path, node);
     map.order.push(path);
@@ -91,7 +94,7 @@ export function addMissingChapters(map: ChapterMap, notes: NoteItem[], bookKey: 
     if (!path) {
       path = '__m' + groups.size;
       groups.set(label, path);
-      const node: ChapterNode = { path, idx: nextIdx++, level: 1, title: label, num: '', rest: label, children: [] };
+      const node: ChapterNode = { path, idx: nextIdx++, level: 1, title: label, num: '', rest: label, parentPath: '', children: [] };
       map.tree.push(node);
       map.byPath.set(path, node);
       map.order.push(path);
@@ -132,4 +135,45 @@ export function chapterCounts(
   };
   for (const r of map.tree) calc(r);
   return { direct, subtree };
+}
+
+
+/** 节点整棵子树的 path（含自己） */
+export function chapterSubtreePaths(node: ChapterNode): string[] {
+  const out: string[] = [node.path];
+  const walk = (n: ChapterNode): void => {
+    for (const c of n.children) {
+      out.push(c.path);
+      walk(c);
+    }
+  };
+  walk(node);
+  return out;
+}
+
+/**
+ * 点击章节行切换选中状态：
+ *   - 点父节：整个子树（父 + 所有子节）一起选中 / 取消；子节行因此都会高亮
+ *   - 子节可单独点；某节点的子树全部选中时祖先自动跟着选中，否则祖先取消选中
+ */
+export function toggleChapterSelection(map: ChapterMap, selected: Set<string>, path: string): void {
+  const node = map.byPath.get(path);
+  if (!node) return;
+  const sub = chapterSubtreePaths(node);
+  const allSelected = sub.every((p) => selected.has(p));
+  if (allSelected) {
+    for (const p of sub) selected.delete(p);
+  } else {
+    for (const p of sub) selected.add(p);
+  }
+  // 祖先：子树全部选中才选中祖先，否则取消（没有半选状态）
+  let parentPath = node.parentPath;
+  let guard = 0;
+  while (parentPath && guard++ < 100) {
+    const pnode = map.byPath.get(parentPath);
+    if (!pnode) break;
+    if (chapterSubtreePaths(pnode).every((p) => selected.has(p))) selected.add(parentPath);
+    else selected.delete(parentPath);
+    parentPath = pnode.parentPath;
+  }
 }

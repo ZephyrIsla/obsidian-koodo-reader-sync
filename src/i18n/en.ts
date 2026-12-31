@@ -96,7 +96,7 @@ export const en = {
     'Also generate frontmatter-only files for leaf sections with no highlights/notes (off by default).',
   'settings.autoSync.name': 'Auto sync',
   'settings.autoSync.desc':
-    'Poll Koodo and sync books that changed. (Polling is wired up in a later milestone; the setting is saved now.)',
+    'When on, polls notes.db (including WAL) at the configured interval and incrementally syncs only already-imported books that have new highlights; books never imported are not auto-created (first import stays manual). If you use different granularity per book, turn auto sync off and import books one by one (incremental).',
   'settings.interval.name': 'Auto sync interval',
   'settings.interval.min': 'minutes',
   'settings.interval.hour': 'hours',
@@ -110,7 +110,9 @@ export const en = {
   'settings.test.button': 'Test connection',
 
   'status.never': 'Koodo: not synced',
+  'status.syncing': 'Koodo syncing…',
   'status.synced': 'Koodo synced {time}',
+  'status.error': 'Koodo sync failed',
 
   'shelf.title': 'Koodo Shelf',
   'shelf.nav.highlights': 'My Highlights',

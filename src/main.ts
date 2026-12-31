@@ -61,8 +61,17 @@ export default class KoodoSyncPlugin extends Plugin {
   private vaultPath = '';
   private commandRefs: Array<{ cmd: any; key: MessageKey }> = [];
   private running = false;
+  /** 单任务队列：自动与手动同步串行执行，不并发 */
+  private taskQueue: Array<() => Promise<void>> = [];
   private shelfListeners = new Set<(reason: ShelfChangeReason) => void>();
   private statusBarEl: HTMLElement | null = null;
+  private syncStatus: 'idle' | 'running' | 'error' = 'idle';
+  private lastSyncError = '';
+  /** 失败重试：初次 + 重试 2 次（等待 syncRetryDelayMs） */
+  syncRetryDelayMs = 1200;
+  private autoTimer: any = null;
+  private autoTimerSpec = '';
+  private autoSignature = '';
 
   async onload(): Promise<void> {
     await this.loadSettings();
@@ -100,6 +109,14 @@ export default class KoodoSyncPlugin extends Plugin {
     });
 
     this.setupStatusBar();
+    this.scheduleAutoSync();
+  }
+
+  onunload(): void {
+    if (this.autoTimer !== null) {
+      clearInterval(this.autoTimer);
+      this.autoTimer = null;
+    }
   }
 
   private registerCommand(id: string, key: MessageKey, callback: () => void): void {
@@ -136,6 +153,7 @@ export default class KoodoSyncPlugin extends Plugin {
 
   async saveSettings(): Promise<void> {
     await this.saveData(this.settings);
+    this.scheduleAutoSync();
   }
 
   describeError(e: unknown): string {
@@ -182,9 +200,20 @@ export default class KoodoSyncPlugin extends Plugin {
   updateStatusBar(): void {
     const el = this.statusBarEl;
     if (!el) return;
-    const time = this.lastSyncTimeText();
-    el.setText(time ? this.t('status.synced', { time }) : this.t('status.never'));
-    if (typeof el.setAttr === 'function') el.setAttr('aria-label', this.t('cmd.openShelf'));
+    let text: string;
+    if (this.syncStatus === 'running') {
+      text = this.t('status.syncing');
+    } else if (this.syncStatus === 'error') {
+      text = this.t('status.error');
+    } else {
+      const time = this.lastSyncTimeText();
+      text = time ? this.t('status.synced', { time }) : this.t('status.never');
+    }
+    el.setText(text);
+    el.toggleClass('mod-error', this.syncStatus === 'error');
+    if (typeof el.setAttr === 'function') {
+      el.setAttr('aria-label', this.syncStatus === 'error' && this.lastSyncError ? this.lastSyncError : this.t('cmd.openShelf'));
+    }
   }
 
   onShelfChange(cb: (reason: ShelfChangeReason) => void): () => void {
@@ -205,7 +234,7 @@ export default class KoodoSyncPlugin extends Plugin {
   }
 
   isBusy(): boolean {
-    return this.running;
+    return this.running || this.taskQueue.length > 0;
   }
 
   /** 打开（或聚焦已打开的）书架标签页 */
@@ -381,44 +410,245 @@ export default class KoodoSyncPlugin extends Plugin {
     return s;
   }
 
-  /** 统一的通知流程：先挂「同步中」，跑完换成结果或错误；并通知书架刷新 */
-  private async runJobWithNotices(loader: () => Promise<SyncPlan>): Promise<void> {
-    if (this.running) {
-      new Notice(this.t('sync.busy'), 4000);
-      return;
+  // ------------------------------------------------------------ 自动同步 / 队列 / 重试 / 日志
+
+  private sleep(ms: number): Promise<void> {
+    return new Promise((resolve) => setTimeout(resolve, ms));
+  }
+
+  private errorText(e: unknown): string {
+    return e instanceof Error ? e.message : String(e);
+  }
+
+  private logSync(text: string): void {
+    try {
+      const dir = this.getPluginDir(this.vaultPath);
+      fs.mkdirSync(dir, { recursive: true });
+      fs.appendFileSync(path.join(dir, 'sync.log'), `[${new Date().toISOString()}] ${text}\n`, 'utf8');
+    } catch (e) {
+      console.error('[koodo-sync] write sync.log failed:', e);
     }
+  }
+
+  /** 单任务队列：空闲时同步启动（保证 isBusy 立刻为 true），忙时排队等前一个完成 */
+  private enqueueTask(task: () => Promise<void>): Promise<void> {
+    return new Promise((resolve) => {
+      this.taskQueue.push(async () => {
+        try {
+          await task();
+        } finally {
+          resolve();
+        }
+      });
+      this.pumpQueue();
+    });
+  }
+
+  private pumpQueue(): void {
+    if (this.running) return;
+    const next = this.taskQueue.shift();
+    if (!next) return;
     this.running = true;
+    this.syncStatus = 'running';
+    this.updateStatusBar();
     this.emitShelfChange('start');
-    const notice = new Notice(this.t('sync.running'), 0);
+    void (async () => {
+      try {
+        await next();
+      } catch (e) {
+        console.error('[koodo-sync] sync task failed:', e);
+      }
+      this.running = false;
+      if (this.taskQueue.length) {
+        this.pumpQueue();
+      } else {
+        if (this.syncStatus === 'running') {
+          this.syncStatus = 'idle';
+          this.updateStatusBar();
+        }
+        this.emitShelfChange('end');
+      }
+    })();
+  }
+
+  /** 失败重试：桥接调用抛错 / 报告里有错误都重试（最多 3 次尝试），每次写 sync.log */
+  private async runSyncWithRetry(books: SyncBookRef[], label: string): Promise<JobReport> {
+    const maxAttempts = 3;
+    let lastErr: unknown = null;
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      try {
+        const report = await this.runSync(books);
+        const errCount = Number(report.totals?.errors) || 0;
+        if (errCount > 0 && attempt < maxAttempts) {
+          this.logSync(`${label} sync attempt ${attempt}/${maxAttempts} finished with ${errCount} error(s); retrying in ${this.syncRetryDelayMs}ms`);
+          await this.sleep(this.syncRetryDelayMs);
+          continue;
+        }
+        if (attempt > 1) this.logSync(`${label} sync succeeded on attempt ${attempt}`);
+        return report;
+      } catch (e) {
+        lastErr = e;
+        this.logSync(`${label} sync attempt ${attempt}/${maxAttempts} failed: ${this.errorText(e)}`);
+        if (attempt < maxAttempts) await this.sleep(this.syncRetryDelayMs);
+      }
+    }
+    throw lastErr || new Error('sync failed');
+  }
+
+  /** 统一同步执行流程（由队列串行调用）：通知 / 重试 / 状态栏 / 日志 */
+  private async executeSyncJob(loader: () => Promise<SyncPlan>, opts: { auto?: boolean } = {}): Promise<void> {
+    const auto = !!opts.auto;
+    const label = auto ? 'auto' : 'manual';
+    const notice = auto ? null : new Notice(this.t('sync.running'), 0);
     try {
       const plan = await loader();
       if (plan.directMessage || !plan.books) {
-        notice.hide();
-        new Notice(plan.directMessage || this.t('sync.noBooks'), 5000);
+        notice?.hide();
+        const msg = plan.directMessage || this.t('sync.noBooks');
+        if (auto) this.logSync(`${label} sync skipped: ${msg}`);
+        else new Notice(msg, 5000);
+        this.syncStatus = 'idle';
+        this.updateStatusBar();
         return;
       }
-      const report = await this.runSync(plan.books);
-      let text = this.formatReport(report);
-      if (plan.prefixName) {
-        text = this.t('sync.bookResult', { name: plan.prefixName, summary: text });
-      }
+      const report = await this.runSyncWithRetry(plan.books, label);
+      const errCount = Number(report.totals?.errors) || 0;
       this.settings.lastSyncAt = new Date().toISOString();
       try {
         await this.saveSettings();
       } catch (e) {
         console.error('[koodo-sync] save lastSyncAt failed:', e);
       }
+      // 记下本次同步后的 notes.db 指纹，避免手动同步完自动同步又立刻空跑
+      this.autoSignature = this.notesDbSignature();
+      this.syncStatus = errCount > 0 ? 'error' : 'idle';
+      this.lastSyncError = errCount > 0 ? this.formatReport(report) : '';
       this.updateStatusBar();
-      notice.hide();
-      new Notice(text, 8000);
+      let text = this.formatReport(report);
+      if (plan.prefixName) {
+        text = this.t('sync.bookResult', { name: plan.prefixName, summary: text });
+      }
+      this.logSync(`${label} sync done: ${text.replace(/\n/g, ' | ')}`);
+      notice?.hide();
+      const changed = (Number(report.totals?.created) || 0) + (Number(report.totals?.updated) || 0);
+      if (!auto) new Notice(text, 8000);
+      else if (errCount > 0 || changed > 0) new Notice(text, 5000);
     } catch (e) {
-      notice.hide();
+      notice?.hide();
       console.error('[koodo-sync]', e);
-      new Notice(this.describeError(e), 10000);
+      const msg = this.describeError(e);
+      this.syncStatus = 'error';
+      this.lastSyncError = msg;
+      this.updateStatusBar();
+      this.logSync(`${label} sync FAILED: ${msg}`);
+      new Notice(msg, 10000);
     } finally {
-      this.running = false;
-      this.emitShelfChange('end');
+      notice?.hide();
     }
+  }
+
+  /** 统一的通知流程：走单任务队列，先挂「同步中」，跑完换成结果或错误；并通知书架刷新 */
+  private async runJobWithNotices(loader: () => Promise<SyncPlan>, opts: { auto?: boolean } = {}): Promise<void> {
+    await this.enqueueTask(() => this.executeSyncJob(loader, opts));
+  }
+
+  // ------------------------------------------------------------ 自动同步轮询
+
+  private autoPollMs(): number {
+    const n = Math.max(1, Number(this.settings.syncIntervalValue) || 30);
+    return n * (this.settings.syncIntervalUnit === 'h' ? 3600000 : 60000);
+  }
+
+  /** notes.db 及 WAL/SHM 的 mtime + size 指纹（只读 stat，不打开数据库） */
+  notesDbSignature(): string {
+    const dir = this.bridge.koodoDir();
+    if (!dir) return '';
+    const configDir = path.join(dir, 'config');
+    const parts: string[] = [];
+    let foundDb = false;
+    for (const name of ['notes.db', 'notes.db-wal', 'notes.db-shm']) {
+      const fp = path.join(configDir, name);
+      try {
+        const st = fs.statSync(fp);
+        parts.push(`${name}:${Math.round(st.mtimeMs)}:${st.size}`);
+        if (name === 'notes.db') foundDb = true;
+      } catch (e) {
+        parts.push(`${name}:-`);
+      }
+    }
+    return foundDb ? parts.join('|') : '';
+  }
+
+  /** 自动同步开关 / 间隔 / Koodo 目录变化时重建定时器；首次基线只记录不触发同步（首次仍需手动） */
+  scheduleAutoSync(): void {
+    const s = this.settings;
+    const dir = this.bridge.koodoDir();
+    const spec = `${s.autoSync ? '1' : '0'}|${s.syncIntervalValue}|${s.syncIntervalUnit}|${dir}`;
+    if (spec === this.autoTimerSpec) return;
+    if (this.autoTimer !== null) {
+      clearInterval(this.autoTimer);
+      this.autoTimer = null;
+    }
+    this.autoTimerSpec = spec;
+    this.autoSignature = '';
+    if (!s.autoSync || !dir) return;
+    this.autoSignature = this.notesDbSignature();
+    if (typeof setInterval === 'function') {
+      const timer = setInterval(() => {
+        void this.checkAutoSync();
+      }, this.autoPollMs());
+      const anyTimer = timer as any;
+      if (anyTimer && typeof anyTimer.unref === 'function') anyTimer.unref();
+      this.autoTimer = timer;
+    }
+  }
+
+  /**
+   * 轮询检查：notes.db（含 WAL）指纹变了才继续；只增量同步「已经导入过且 dirty」的书，
+   * 从没导入过的书不会自动建文件（首次仍需手动）。返回是否真的触发了自动同步。
+   */
+  async checkAutoSync(): Promise<boolean> {
+    if (!this.settings.autoSync) return false;
+    if (this.isBusy()) return false;
+    const sig = this.notesDbSignature();
+    if (!sig) return false;
+    if (!this.autoSignature) {
+      this.autoSignature = sig;
+      return false;
+    }
+    if (sig === this.autoSignature) return false;
+    this.autoSignature = sig;
+    let state: any = { books: {} };
+    try {
+      state = this.readState();
+    } catch (e) {
+      state = { books: {} };
+    }
+    const importedKeys = new Set<string>();
+    for (const [k, b] of Object.entries(state.books || {}) as Array<[string, any]>) {
+      if (b && (b.hash || (b.files && Object.keys(b.files).length))) importedKeys.add(k);
+    }
+    if (!importedKeys.size) {
+      this.logSync('auto sync skipped: no imported books yet (first sync remains manual)');
+      return false;
+    }
+    let cat: ShelfCatalog;
+    try {
+      cat = await this.fetchCatalog();
+    } catch (e) {
+      this.logSync(`auto sync catalog failed: ${this.errorText(e)}`);
+      return false;
+    }
+    const books: SyncBookRef[] = cat.books
+      .filter((b) => importedKeys.has(b.key) && b.dirty)
+      .map((b) => ({ key: b.key, name: b.name }));
+    if (!books.length) {
+      this.logSync('auto sync: notes.db changed, no imported book has new highlights');
+      return false;
+    }
+    this.logSync(`auto sync triggered: ${books.length} imported book(s) changed`);
+    await this.runJobWithNotices(async () => ({ books }), { auto: true });
+    return true;
   }
 
   /** 书架里点「导入」/「导入所选」/ 详情页确认导入用：按每本书当前计划（state plan，缺省用默认）同步 */

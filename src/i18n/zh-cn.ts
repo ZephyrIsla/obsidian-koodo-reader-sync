@@ -92,7 +92,7 @@ export const zhCn: Record<MessageKey, string> = {
   'settings.blockIds.desc': '在每条高亮 / 批注末尾写入 ^k-… 块 ID（编辑视图里默认隐藏，光标点进那一行才显示，鼠标扫过不显示），用于「跳转到笔记对应段落」和「复制块链接 / 块引用」。关闭后：新同步的笔记不再写入块 ID，跳转只能打开文件、无法定位到具体段落，复制块链接 / 引用也不可用；已有块 ID 不会被自动删除，除非重新同步该书（手改保护的文件仍会跳过）。',
   'settings.autoSync.name': '自动同步',
   'settings.autoSync.desc':
-    '定时轮询 Koodo，只同步有变动的书。（自动轮询在后面的里程碑接入，现在先保存设置。）',
+    '开启后按设定间隔轮询 Koodo 的 notes.db（含 WAL）改动，只增量同步已经导入过、有新内容的书；从没导入过的书不会自动创建笔记（首次仍需手动）。颗粒度按书设置不同的用户建议关闭自动同步，改用书架逐本导入（增量）。',
   'settings.interval.name': '自动同步间隔',
   'settings.interval.min': '分钟',
   'settings.interval.hour': '小时',
@@ -106,7 +106,9 @@ export const zhCn: Record<MessageKey, string> = {
   'settings.test.button': '测试连接',
 
   'status.never': 'Koodo：尚未同步',
+  'status.syncing': 'Koodo 同步中…',
   'status.synced': 'Koodo 已同步 {time}',
+  'status.error': 'Koodo 同步失败',
 
   'shelf.title': 'Koodo 书架',
   'shelf.nav.highlights': '我的高亮',

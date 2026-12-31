@@ -55,6 +55,7 @@ def connect_ro(path):
     con = sqlite3.connect(uri, uri=True, timeout=10)
     con.row_factory = sqlite3.Row
     con.execute("PRAGMA query_only=1")
+    con.execute("PRAGMA busy_timeout=10000")
     return con
 
 
