@@ -79,6 +79,8 @@ export interface TocResponse {
   defaultDepth: number;
   plan?: BookPlan;
   tree: TocNode[];
+  /** noteKey → 目录节点 path（和 tree 的 path 对应；笔记面板按章节筛选 / 分组用） */
+  keyPaths?: Record<string, string>;
 }
 
 export interface SyncBookRef {

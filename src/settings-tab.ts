@@ -1,5 +1,6 @@
 import { App, PluginSettingTab, Setting, TextComponent } from 'obsidian';
 import type KoodoSyncPlugin from './main';
+import { createSearchBox } from './ui/search-box';
 import { detectKoodoDir } from './bridge';
 import type { LanguageSetting } from './i18n';
 import {
@@ -17,6 +18,7 @@ const CALIBRE_DOWNLOAD_URL: Record<string, string> = {
 
 export class KoodoSyncSettingTab extends PluginSettingTab {
   plugin: KoodoSyncPlugin;
+  private searchQuery = '';
 
   constructor(app: App, plugin: KoodoSyncPlugin) {
     super(app, plugin);
@@ -30,6 +32,19 @@ export class KoodoSyncSettingTab extends PluginSettingTab {
     const t = (key: Parameters<KoodoSyncPlugin['t']>[0], params?: Record<string, string | number>) =>
       plugin.t(key, params);
     const s = plugin.settings;
+
+    // 顶部搜索框：按设置项名称 / 说明 / 按钮文字过滤设置项（清空恢复全部）
+    const search = createSearchBox(containerEl, {
+      inputClass: 'koodo-settings-search-input',
+      placeholder: t('settings.search.placeholder'),
+      clearTitle: t('search.clear'),
+      value: this.searchQuery,
+      onInput: (v) => {
+        this.searchQuery = v;
+        this.applySettingsSearch(containerEl, search.wrap, v);
+      },
+    });
+    search.wrap.addClass('koodo-settings-search');
 
     // ------------------------------------------------------------ 语言
     new Setting(containerEl).setName(t('settings.language.heading')).setHeading();
@@ -350,6 +365,91 @@ export class KoodoSyncSettingTab extends PluginSettingTab {
             btn.setDisabled(false);
           });
       });
+
+    this.applySettingsSearch(containerEl, search.wrap, this.searchQuery);
+  }
+
+  /** 设置页顶部搜索：隐藏不匹配的设置项 / 空分组，输入框本身始终保留 */
+  private applySettingsSearch(containerEl: HTMLElement, searchEl: HTMLElement, query: string): void {
+    const norm = String(query || '').trim().toLowerCase();
+    const children = Array.from(containerEl.children || []) as HTMLElement[];
+    const items = children.filter((el) => el !== searchEl);
+
+    const classList = (el: HTMLElement): string[] => {
+      const out: string[] = [];
+      const anyEl = el as any;
+      if (anyEl.classList) {
+        for (let i = 0; i < anyEl.classList.length; i++) out.push(anyEl.classList[i]);
+      }
+      if (typeof anyEl.className === 'string') out.push(...anyEl.className.split(/\s+/));
+      if (anyEl.classes && typeof anyEl.classes.forEach === 'function') {
+        anyEl.classes.forEach((c: string) => out.push(c));
+      }
+      return out.filter(Boolean);
+    };
+    const isHeading = (el: HTMLElement): boolean => classList(el).includes('setting-item-heading');
+    const isSettingItem = (el: HTMLElement): boolean => classList(el).includes('setting-item');
+    const toggleHidden = (el: HTMLElement, hidden: boolean): void => {
+      const anyEl = el as any;
+      if (anyEl.classList) anyEl.classList.toggle('is-hidden', hidden);
+      else if (typeof anyEl.toggleClass === 'function') anyEl.toggleClass('is-hidden', hidden);
+    };
+    const textOf = (el: HTMLElement | null): string => {
+      if (!el) return '';
+      let text = String((el as any).textContent || (el as any).innerText || '');
+      try {
+        const fields = Array.from(el.querySelectorAll('input, textarea, select, button')) as any[];
+        for (const f of fields) {
+          text +=
+            ' ' +
+            String(f.placeholder || '') +
+            ' ' +
+            String(f.value || '') +
+            ' ' +
+            String(f.getAttribute && f.getAttribute('aria-label') ? f.getAttribute('aria-label') : '');
+        }
+      } catch (e) {
+        // 只按文本匹配
+      }
+      return text.toLowerCase();
+    };
+
+    type Entry = { el: HTMLElement; accessory: boolean };
+    type Group = { heading: HTMLElement | null; entries: Entry[] };
+    const groups: Group[] = [];
+    let cur: Group = { heading: null, entries: [] };
+    groups.push(cur);
+    for (const el of items) {
+      if (isHeading(el)) {
+        cur = { heading: el, entries: [] };
+        groups.push(cur);
+      } else {
+        cur.entries.push({ el, accessory: !isSettingItem(el) });
+      }
+    }
+
+    for (const g of groups) {
+      const headingText = textOf(g.heading);
+      const headingMatch = !!norm && headingText.includes(norm);
+      let any = false;
+      let prevVisible = false;
+      for (const ent of g.entries) {
+        let show: boolean;
+        if (!norm) show = true;
+        else if (headingMatch) show = true;
+        else if (ent.accessory) show = prevVisible || textOf(ent.el).includes(norm);
+        else {
+          show = textOf(ent.el).includes(norm);
+          prevVisible = show;
+        }
+        toggleHidden(ent.el, !show);
+        if (show) any = true;
+      }
+      if (g.heading) {
+        const showHeading = !norm || headingMatch || any;
+        toggleHidden(g.heading, !showHeading);
+      }
+    }
   }
 
   private async refreshCalibreStatus(el: HTMLElement): Promise<void> {

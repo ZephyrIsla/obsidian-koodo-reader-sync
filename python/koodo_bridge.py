@@ -995,6 +995,15 @@ def cmd_toc(args, cfg):
             "children": [serialize(c) for c in n.children],
         }
 
+    # 每条标注（noteKey）落在目录树的哪个节点 path（笔记面板按章节筛选 / 分组用，和详情页同一棵树）
+    key_paths = {}
+    for n in flat:
+        p = path_of[id(n)]
+        for r in n.recs:
+            k = r.get("key")
+            if k is not None:
+                key_paths[str(k)] = p
+
     return {
         "ok": True,
         "bookKey": args.key,
@@ -1004,6 +1013,7 @@ def cmd_toc(args, cfg):
         "defaultDepth": default_depth,
         "plan": plan,
         "tree": [serialize(r) for r in roots],
+        "keyPaths": key_paths,
     }
 
 

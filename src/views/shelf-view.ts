@@ -20,6 +20,7 @@ import {
 import type { NoteKind } from '../notes/data';
 import { NotesPage } from './notes-page';
 import { BookDetailPage } from './book-detail-page';
+import { createSearchBox } from '../ui/search-box';
 
 export const VIEW_TYPE_SHELF = 'koodo-shelf';
 
@@ -237,14 +238,14 @@ export class ShelfView extends ItemView {
     if (!bar) return;
     bar.empty();
 
-    const search = bar.createEl('input', {
-      cls: 'koodo-search',
-      attr: { type: 'search', placeholder: this.t('shelf.search.placeholder'), 'aria-label': this.t('shelf.search.placeholder') },
-    });
-    search.value = this.ui.query;
-    search.addEventListener('input', () => {
-      this.ui.query = search.value;
-      this.renderContent();
+    createSearchBox(bar, {
+      placeholder: this.t('shelf.search.placeholder'),
+      clearTitle: this.t('search.clear'),
+      value: this.ui.query,
+      onInput: (v) => {
+        this.ui.query = v;
+        this.renderContent();
+      },
     });
 
     const statusSel = bar.createEl('select', {
