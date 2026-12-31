@@ -939,7 +939,7 @@ def cmd_toc(args, cfg):
         "ok": True,
         "bookKey": args.key,
         "name": names[args.key],
-        "mode": {"toc": "目录", "ncx": "目录·NCX", "pdf": "PDF 目录", "fallback": "按章节"}.get(mode, mode),
+        "mode": {"toc": "EPUB 目录", "ncx": "EPUB 目录·NCX 兜底", "pdf": "PDF 目录", "fallback": "按章节"}.get(mode, mode),
         "count": len(flat),
         "defaultDepth": default_depth,
         "plan": plan,
@@ -1080,7 +1080,6 @@ def cmd_job(args, cfg):
             picked, plan_desc = _select_picked(roots, plan, cfg2)
             res["planDesc"] = plan_desc
             res["mode"] = mode
-            planned_names = {n.file for n in picked}
 
             # 文件名（和旧 run() 一致）
             used = set()
@@ -1102,6 +1101,7 @@ def cmd_job(args, cfg):
                     k += 1
                 used.add(raw.lower())
                 n.file = raw
+            planned_names = {n.file for n in picked}
 
             preset = ((cfg2.get("book_overrides") or {}).get(bname) or {}).get("tag_preset") or cfg2.get("tag_preset")
             cfg_local = dict(cfg2)

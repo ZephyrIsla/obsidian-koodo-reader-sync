@@ -10,9 +10,10 @@ koodo2ob —— 把 Koodo Reader 导出的 JSON 变成 Obsidian 章节笔记
 
 层级从哪来：
   Koodo 的 chapter 字段只有「章」（h1），小节信息在 chapterIndex 里。
-  脚本直接打开 <bookKey>.epub，按 spine 顺序抽 h1~h6 建树，
-  再用 chapterIndex + characterRange.start 把每条标注落到具体小节。
-  没有 epub（pdf/mobi/azw3）或解析不出来时，退回「一章一文件」的老办法。
+  脚本直接打开 <bookKey>.epub，读它自带的目录（和 Koodo 看到的同一个）：
+  EPUB3 nav → EPUB2 ncx → 正文 h1~h6 兜底；再用 cfi 里的文档号 + 文本位置
+  把每条标注落到具体小节。没有 epub（pdf/mobi/azw3）或解析不出来时，
+  退回「一章一文件」的老办法。
 
 双击「生成笔记.bat」走菜单；也可以用命令行参数直接跑。
 """
@@ -22,6 +23,7 @@ import bisect
 import html as _html
 import json
 import os
+import posixpath
 import re
 import sys
 import shutil
@@ -40,6 +42,7 @@ except ImportError:                   # 老版本只提供 fitz 这个名字
         pymupdf = None
 from urllib.parse import unquote
 from collections import defaultdict
+from html.parser import HTMLParser
 
 # ---------------------------------------------------------------- 默认配置
 
@@ -575,24 +578,298 @@ def find_book_file(book_dir, key):
     return None
 
 
-def read_opf(z):
-    name = next((n for n in z.namelist() if n.endswith(".opf")), None)
-    if not name:
-        return "", []
-    xml = z.read(name).decode("utf-8", "ignore")
-    base = os.path.dirname(name)
-    m = re.search(r"<dc:title[^>]*>(.*?)</dc:title>", xml, re.S)
+def _local_name(tag):
+    return tag.split("}", 1)[-1].split(":")[-1].lower()
+
+
+def _read_rootfile(z):
+    """META-INF/container.xml → 根 OPF 路径"""
+    try:
+        raw = z.read("META-INF/container.xml").decode("utf-8", "ignore")
+    except Exception:
+        return ""
+    m = re.search(r"<rootfile[^>]*full-path\s*=\s*[\"']([^\"']+)[\"']", raw)
+    return unquote(m.group(1)) if m else ""
+
+
+def read_package(z):
+    """读 EPUB 的包信息。按 container.xml 找根 OPF（合并本里才不会抓错子书），
+    返回 {'opf','title','manifest','spine','nav_path','ncx_path'}；读不到就 None。
+    """
+    names = z.namelist()
+    nameset = set(names)
+    opf = _read_rootfile(z)
+    if not opf or opf not in nameset:
+        cands = [n for n in names if n.lower().endswith(".opf")]
+        if not cands:
+            return None
+        # 没有 container.xml 时取最浅层的（合并本里根 OPF 最浅）
+        opf = sorted(cands, key=lambda x: (x.count("/"), len(x)))[0]
+    try:
+        raw = z.read(opf).decode("utf-8", "ignore")
+    except Exception:
+        return None
+    opf_dir = posixpath.dirname(opf)
+    m = re.search(r"<dc:title[^>]*>(.*?)</dc:title>", raw, re.S | re.I)
     title = _clean(m.group(1)) if m else ""
-    ids = [m.group(1) for m in re.finditer(r'<itemref[^>]*idref="([^"]+)"', xml)]
-    href = {}
-    for m in re.finditer(r"<item\b[^>]*>", xml):
+    manifest = {}
+    for m in re.finditer(r"<item\b[^>]*>", raw, re.I):
         tag = m.group(0)
-        i = re.search(r'id="([^"]+)"', tag)
-        h = re.search(r'href="([^"]+)"', tag)
-        if i and h:
-            href[i.group(1)] = h.group(1)
-    order = [os.path.join(base, href[i]).replace("\\", "/") for i in ids if i in href]
-    return title, order
+
+        def attr(name, _t=tag):
+            mm = re.search(r"\b" + name + r"\s*=\s*[\"']([^\"']*)[\"']", _t)
+            return mm.group(1) if mm else ""
+
+        iid = attr("id")
+        if not iid:
+            continue
+        manifest[iid] = {"href": unquote(attr("href")), "media": attr("media-type").lower(),
+                         "props": attr("properties").lower()}
+    sm = re.search(r"<spine\b[^>]*>", raw, re.I)
+    toc_id = ""
+    if sm:
+        tm = re.search(r"\btoc\s*=\s*[\"']([^\"']+)[\"']", sm.group(0))
+        toc_id = tm.group(1) if tm else ""
+    spine = []
+    for sid in re.findall(r"<itemref\b[^>]*\bidref\s*=\s*[\"']([^\"']+)[\"']", raw, re.I):
+        it = manifest.get(sid)
+        if it:
+            spine.append(posixpath.normpath(posixpath.join(opf_dir, it["href"])).lstrip("/"))
+
+    def mk(i):
+        if not i or i not in manifest:
+            return ""
+        return posixpath.normpath(posixpath.join(opf_dir, manifest[i]["href"])).lstrip("/")
+
+    nav_id = next((i for i, it in manifest.items() if "nav" in it["props"].split()), "")
+    if not nav_id:
+        nav_id = next((i for i, it in manifest.items()
+                       if it["href"].lower().endswith(("nav.xhtml", "nav.html", "toc.xhtml"))), "")
+    ncx_id = toc_id if (toc_id in manifest and manifest[toc_id]["media"] in ("", "application/x-dtbncx+xml")) else ""
+    if not ncx_id:
+        ncx_id = next((i for i, it in manifest.items()
+                       if it["media"] == "application/x-dtbncx+xml" or it["href"].lower().endswith(".ncx")), "")
+    return {"opf": opf, "title": title, "manifest": manifest, "spine": spine,
+            "nav_path": mk(nav_id), "ncx_path": mk(ncx_id)}
+
+
+class _NavParser(HTMLParser):
+    """抽 EPUB3 nav 里的条目：[(层级, 标题, href)]；没有链接的 span 分组标题也收。"""
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.navs = []
+        self.cur = None
+        self.list_depth = 0
+        self.in_a = False
+        self.a_href = ""
+        self.a_text = []
+        self.in_span = False
+        self.span_text = []
+        self.li_pending = None
+
+    def handle_starttag(self, tag, attrs):
+        t = tag.lower()
+        a = {k.lower(): (v or "") for k, v in attrs}
+        if t == "nav":
+            typ = a.get("epub:type", "") + " " + a.get("type", "")
+            self.cur = {"type": typ.strip(), "id": a.get("id", ""),
+                        "label": a.get("aria-label", ""), "items": []}
+            self.navs.append(self.cur)
+            self.list_depth = 0
+            return
+        if self.cur is None:
+            return
+        if t in ("ol", "ul"):
+            self.list_depth += 1
+        elif t == "li":
+            self.li_pending = len(self.cur["items"])
+        elif t == "a" and self.list_depth > 0:
+            self.in_a = True
+            self.a_href = a.get("href", "")
+            self.a_text = []
+        elif t == "span" and self.list_depth > 0 and self.li_pending is not None:
+            # 无链接的一级 label 常见于分组标题：只有当前 li 还没有条目时才收
+            if len(self.cur["items"]) == self.li_pending:
+                self.in_span = True
+                self.span_text = []
+
+    def handle_endtag(self, tag):
+        t = tag.lower()
+        if self.cur is None:
+            return
+        if t == "nav":
+            self.cur = None
+            self.list_depth = 0
+            return
+        if t == "a" and self.in_a:
+            label = _clean("".join(self.a_text))
+            if label:
+                self.cur["items"].append((self.list_depth, label, self.a_href))
+            self.in_a = False
+        elif t == "span" and self.in_span:
+            label = _clean("".join(self.span_text))
+            if label:
+                self.cur["items"].append((self.list_depth, label, ""))
+            self.in_span = False
+        elif t in ("ol", "ul") and self.list_depth > 0:
+            self.list_depth -= 1
+
+    def handle_data(self, data):
+        if self.in_a:
+            self.a_text.append(data)
+        elif self.in_span:
+            self.span_text.append(data)
+
+
+def parse_nav_html(raw):
+    """EPUB3 nav.xhtml → [(层级, 标题, href)]；优先 epub:type=toc 的那个 nav。"""
+    p = _NavParser()
+    try:
+        p.feed(raw)
+    except Exception:
+        pass
+    picked = None
+    for nv in p.navs:
+        if "toc" in nv["type"].split():
+            picked = nv
+            break
+    if picked is None:
+        for nv in p.navs:
+            if nv["items"]:
+                picked = nv
+                break
+    if picked is None:
+        return [], {}
+    return picked["items"], picked
+
+
+def parse_ncx(xml_bytes):
+    """navMap → [(层级, 标题, src)]；命名空间不敏感，坏 XML 尽量救一下"""
+    items = []
+    try:
+        root = ET.fromstring(xml_bytes)
+    except Exception:
+        try:
+            root = ET.fromstring(re.sub(rb"^\s*<\?xml[^>]*\?>", b"", xml_bytes))
+        except Exception:
+            return items
+    nav = None
+    for el in root.iter():
+        if _local_name(el.tag) == "navmap":
+            nav = el
+            break
+    if nav is None:
+        return items
+
+    def walk(el, level):
+        for ch in list(el):
+            if _local_name(ch.tag) != "navpoint":
+                continue
+            label, src = "", ""
+            for c in ch.iter():
+                lc = _local_name(c.tag)
+                if lc == "navlabel" and not label:
+                    for t in c.iter():
+                        if _local_name(t.tag) == "text" and t.text:
+                            label = _clean(t.text)
+                            break
+                elif lc == "content" and not src:
+                    src = c.get("src") or ""
+            if label:
+                items.append((level, label, src))
+            walk(ch, level + 1)
+
+    walk(nav, 1)
+    return items
+
+
+def _doc_index(order, path):
+    """zip 内路径 → spine 序号；大小写 / 目录层级不一致时按文件名再找一次"""
+    if not path:
+        return None
+    if path in order:
+        return order.index(path)
+    low = path.lower()
+    for i, o in enumerate(order):
+        if o.lower() == low:
+            return i
+    base = posixpath.basename(path).lower()
+    for i, o in enumerate(order):
+        if posixpath.basename(o).lower() == base:
+            return i
+    return None
+
+
+def _anchor_pos(raw, anchor):
+    """锚点在纯文本里的偏移（和 h 标签定位同一坐标系）；找不到返回 None"""
+    for a in (anchor, unquote(anchor)):
+        if not a:
+            continue
+        m = re.search(r"(?:id|name)\s*=\s*[\"']" + re.escape(a) + r"[\"']", raw)
+        if m:
+            return len(html_text(raw[:m.start()]))
+    return None
+
+
+def build_toc_heads(z, items, base, order):
+    """自带目录条目 [(层级, 标题, href)] → [(doc, pos, 层级, 标题)]。
+
+    pos 是该锚点在 html_text 里的偏移。同一文档多条目录项却没锚点/锚点失效时：
+    先按标题文本在文档里找（从上一位置往后），仍找不到就沿用上一位置。
+    目录阅读顺序不必等于 spine 顺序（封面常被排到最后），所以不跨文档压平。
+    """
+    raw_cache = {}
+
+    def get_raw(path):
+        if path not in raw_cache:
+            try:
+                raw_cache[path] = z.read(path).decode("utf-8", "ignore")
+            except Exception:
+                raw_cache[path] = ""
+        return raw_cache[path]
+
+    resolved = []
+    for lv, title, href in items:
+        title = _clean(title or "")
+        if not title:
+            continue
+        file_part, _, anchor = (href or "").partition("#")
+        file_part = unquote(file_part.replace("\\", "/")).split("?")[0]
+        path = posixpath.normpath(posixpath.join(base, file_part)).lstrip("/") if file_part else ""
+        doc = _doc_index(order, path)
+        if doc is None:
+            continue
+        pos = _anchor_pos(get_raw(order[doc]), anchor) if anchor else None
+        resolved.append([doc, pos, lv, title])
+
+    by_doc = defaultdict(list)
+    for i, r in enumerate(resolved):
+        by_doc[r[0]].append(i)
+    for doc, idxs in by_doc.items():
+        raw = get_raw(order[doc])
+        norm_obj = None
+        prev_pos = 0
+        for i in idxs:
+            r = resolved[i]
+            pos = r[1]
+            if pos is None and len(idxs) > 1:
+                if norm_obj is None:
+                    norm_obj = _Norm(html_text(raw))
+                nd = WS_RE.sub("", r[3])
+                start = norm_obj.idx(prev_pos) if prev_pos else 0
+                k = norm_obj.s.find(nd, start) if nd else -1
+                if k < 0 and nd:
+                    k = norm_obj.s.find(nd)
+                if k >= 0 and norm_obj.map[k] >= prev_pos:
+                    pos = norm_obj.map[k]
+            if pos is None:
+                pos = prev_pos
+            elif pos < prev_pos:
+                pos = prev_pos
+            r[1] = pos
+            prev_pos = pos
+    return [(r[0], r[1], r[2], r[3]) for r in resolved]
 
 
 class Node:
@@ -608,91 +885,6 @@ class Node:
 
     def __repr__(self):
         return f"<Node L{self.level} {self.title!r}>"
-
-
-NCX_NS = {"n": "http://www.daisy.org/z3986/2005/ncx/"}
-
-
-def _ncx_locate(z, order, base, href):
-    """NCX 的 src → (doc 序号, 该锚点在纯文本里的偏移)"""
-    file_part, _, anchor = (href or "").partition("#")
-    file_part = unquote(file_part.replace("\\", "/"))
-    path = ""
-    if file_part:
-        path = os.path.normpath(os.path.join(base, file_part)).replace("\\", "/")
-    di = None
-    for i, o in enumerate(order):
-        if path and o.lower() == path.lower():
-            di = i
-            break
-    if di is None and path:
-        # 目录层级不一致时退回按文件名匹配
-        b = os.path.basename(path).lower()
-        for i, o in enumerate(order):
-            if os.path.basename(o).lower() == b:
-                di = i
-                break
-    if di is None:
-        return None, 0
-    if not anchor:
-        return di, 0
-    try:
-        raw = z.read(order[di]).decode("utf-8", "ignore")
-    except Exception:
-        return di, 0
-    m = re.search(r'(?:id|name)\s*=\s*["\']' + re.escape(anchor) + r'["\']', raw)
-    if not m:
-        return di, 0
-    # 用同一套 html_text 换算偏移，和 h 标签的坐标保持同一坐标系
-    return di, len(html_text(raw[:m.start()]))
-
-
-def ncx_heads(z, order):
-    """没有 h 标签时，退回 toc.ncx 的 navPoint 层级。
-
-    返回和 h 标签一样的 [(doc, pos, level, title)]，所以后面的建树、
-    归属计算不用改。
-    """
-    names = [n for n in z.namelist() if n.lower().endswith(".ncx")]
-    if not names:
-        return []
-    ncx_name = names[0]
-    try:
-        root = ET.fromstring(z.read(ncx_name))
-    except Exception:
-        return []
-    nav = root.find("n:navMap", NCX_NS)
-    if nav is None:
-        return []
-    base = os.path.dirname(ncx_name)
-    out = []
-
-    def walk(parent, level):
-        for np_ in parent.findall("n:navPoint", NCX_NS):
-            lab = np_.find("n:navLabel/n:text", NCX_NS)
-            title = _clean(lab.text or "") if lab is not None else ""
-            src = np_.find("n:content", NCX_NS)
-            href = src.get("src") if src is not None else ""
-            if title:
-                doc, pos = _ncx_locate(z, order, base, href)
-                if doc is not None:
-                    out.append((doc, pos, level, title))
-            walk(np_, level + 1)
-
-    walk(nav, 1)
-    if not out:
-        return []
-
-    # 同一文档里好几条却都没锚点（= 位置都是 0），只能留第一条，
-    # 否则标注会全被判到最后一个节点上。
-    by_doc = defaultdict(list)
-    for e in out:
-        by_doc[e[0]].append(e)
-    cleaned = []
-    for doc, es in by_doc.items():
-        cleaned.extend(es[:1] if len(es) > 1 and all(p == 0 for _, p, _, _ in es) else es)
-    cleaned.sort(key=lambda x: (x[0], x[1]))
-    return cleaned
 
 
 _PDF_WARNED = set()
@@ -863,37 +1055,75 @@ def convert_to_epub(path):
 
 
 def load_epub_toc(path):
+    """目录来源与 Koodo（epub.js）一致：nav → ncx → 正文 h1~h6 兜底。
+
+    nav 只有 1 条（常见于只写了个书名/封面的坏 nav）时也退回 ncx。
+    """
     try:
         z = zipfile.ZipFile(path)
     except Exception:
         return None
-    title, order = read_opf(z)
-    heads, cache = [], {}
-    prev_doc = None
-    for di, href in enumerate(order):
-        if href not in z.namelist():
-            continue
-        try:
-            raw = z.read(href).decode("utf-8", "ignore")
-        except Exception:
-            continue
-        text, hs = doc_headings(raw)
-        cache[di] = text
-        for h in hs:
-            # 跨文档的首标题和上一条同级同名 → 多半是页眉/书名重复，跳过
-            if (heads and di != prev_doc and heads[-1][2] == h["level"]
-                    and heads[-1][3] == h["text"] and heads[-1][0] == prev_doc):
-                continue
-            heads.append((di, h["pos"], h["level"], h["text"]))
-        prev_doc = di
-    kind = "h"
-    if not heads:
-        heads = ncx_heads(z, order)
-        kind = "ncx"
-    if not heads:
-        return None
-    return {"order": order, "heads": heads, "cache": cache,
-            "title": title, "path": path, "from": kind}
+    try:
+        pkg = read_package(z)
+        if not pkg:
+            return None
+        order = pkg["spine"]
+        names = set(z.namelist())
+        heads, kind, cache = [], "h", {}
+        # 1) EPUB3 nav
+        if pkg["nav_path"] and pkg["nav_path"] in names:
+            try:
+                raw = z.read(pkg["nav_path"]).decode("utf-8", "ignore")
+                items, _meta = parse_nav_html(raw)
+            except Exception:
+                items = []
+            if items and len(items) >= 2:
+                heads = build_toc_heads(z, items, posixpath.dirname(pkg["nav_path"]), order)
+                if heads:
+                    kind = "nav"
+        # 2) EPUB2 ncx
+        if not heads and pkg["ncx_path"] and pkg["ncx_path"] in names:
+            try:
+                items = parse_ncx(z.read(pkg["ncx_path"]))
+            except Exception:
+                items = []
+            if items:
+                heads = build_toc_heads(z, items, posixpath.dirname(pkg["ncx_path"]), order)
+                if heads:
+                    kind = "ncx"
+        if heads:
+            for di, href in enumerate(order):
+                if href not in names:
+                    continue
+                try:
+                    cache[di] = html_text(z.read(href).decode("utf-8", "ignore"))
+                except Exception:
+                    pass
+        else:
+            # 3) 兜底：正文标题
+            prev_doc = None
+            for di, href in enumerate(order):
+                if href not in names:
+                    continue
+                try:
+                    raw = z.read(href).decode("utf-8", "ignore")
+                except Exception:
+                    continue
+                text, hs = doc_headings(raw)
+                cache[di] = text
+                for h in hs:
+                    # 跨文档的首标题和上一条同级同名 → 多半是页眉/书名重复，跳过
+                    if (heads and di != prev_doc and heads[-1][2] == h["level"]
+                            and heads[-1][3] == h["text"] and heads[-1][0] == prev_doc):
+                        continue
+                    heads.append((di, h["pos"], h["level"], h["text"]))
+                prev_doc = di
+        if not heads:
+            return None
+        return {"order": order, "heads": heads, "cache": cache,
+                "title": pkg["title"], "path": path, "from": kind}
+    finally:
+        z.close()
 
 
 def load_toc(book_dir, key):
@@ -932,9 +1162,21 @@ def build_nodes(toc):
 
 
 def assign_records(flat, toc, recs):
-    """把每条标注挂到具体小节；返回 (命中数, 没落位的列表)"""
-    keys = [(n.doc, n.pos) for n in flat]
+    """把每条标注挂到具体小节；返回 (命中数, 没落位的列表)
+
+    按「文档」分组各自二分：取同一文档里位置在标注之前、最近的那个目录项；
+    同位置取最后一条（最深的那个小节）。标注在本文档第一条目录项之前 → 归
+    上一个目录项；本文档没有目录项 → 按全局 (doc, pos) 找前驱。
+    docCfi 比 chapterIndex 准（两者偶尔对不上），优先用 docCfi。
+    """
     texts = {di: _Norm(t) for di, t in toc["cache"].items()}
+    by_doc = defaultdict(list)
+    for idx, n in enumerate(flat):
+        by_doc[n.doc].append((n.pos, idx))
+    for d in by_doc:
+        by_doc[d].sort()
+    gkeys = sorted((n.doc, n.pos, idx) for idx, n in enumerate(flat))
+    nflat = len(flat)
     hit, miss = 0, []
     for r in recs:
         needle = WS_RE.sub("", r["text"])
@@ -942,8 +1184,8 @@ def assign_records(flat, toc, recs):
             miss.append(r)
             continue
         placed = None
-        order = [r["chapterIndex"], r["docCfi"]]
-        for di in order:
+        orders = (r.get("docCfi"), r.get("chapterIndex"))
+        for di in orders:
             if di in texts:
                 i = texts[di].s.find(needle)
                 if i >= 0:
@@ -951,7 +1193,7 @@ def assign_records(flat, toc, recs):
                     break
         if placed is None and len(needle) > 12:
             short = needle[:12]
-            for di in order:
+            for di in orders:
                 if di in texts:
                     i = texts[di].s.find(short)
                     if i >= 0:
@@ -962,12 +1204,17 @@ def assign_records(flat, toc, recs):
             continue
         doc, pos = placed
         r["_doc"] = doc
-        j = bisect.bisect_right(keys, (doc, pos)) - 1
-        if j < 0:
-            # 在第一个标题之前：挂到第一章
-            node = flat[0]
+        nodes = by_doc.get(doc)
+        if nodes:
+            j = bisect.bisect_right(nodes, (pos, nflat)) - 1
+            if j >= 0:
+                node = flat[nodes[j][1]]
+            else:
+                jj = bisect.bisect_left(gkeys, (doc, -1, -1)) - 1
+                node = flat[gkeys[jj][2]] if jj >= 0 else flat[0]
         else:
-            node = flat[j]
+            jj = bisect.bisect_right(gkeys, (doc, pos, nflat)) - 1
+            node = flat[gkeys[jj][2]] if jj >= 0 else flat[0]
         node.recs.append(r)
         hit += 1
     return hit, miss
@@ -1424,14 +1671,18 @@ def prepare_book(books, names, bk, cfg):
             else:
                 hit, miss = assign_records(flat, toc, recs)
             if miss:
-                # 落不到小节的：按 Kodo 的章名找对应标题，再不行挂第一个
-                by_ch = {n.title.strip(): n for n in flat}
+                # 落不到小节的：按 Koodo 的章名找对应标题，再不行挂第一个
+                by_ch = {}
+                for n in flat:
+                    by_ch.setdefault(WS_RE.sub("", n.title).lower(), n)
                 for r in miss:
-                    tgt = by_ch.get((r["chapter"] or "").strip()) or flat[0]
+                    key = WS_RE.sub("", (r["chapter"] or "")).lower()
+                    tgt = by_ch.get(key) or flat[0]
                     tgt.recs.append(r)
             number_nodes(roots)
             index_nodes(roots)
-            return roots, flat, ("toc" if toc.get("from") == "h" else toc.get("from", "ncx"))
+            kind = toc.get("from", "ncx")
+            return roots, flat, ("toc" if kind in ("nav", "h") else kind)
     roots = fallback_nodes(books, bk)
     for n in roots:
         n.has_recs = bool(n.recs)
@@ -1582,7 +1833,7 @@ def pick_nodes(roots, depth, rows=26):
 
 
 def mode_label(mode):
-    return {"toc": "epub 目录", "ncx": "epub 目录·NCX 兜底",
+    return {"toc": "EPUB 目录", "ncx": "EPUB 目录·NCX 兜底",
             "pdf": "PDF 目录"}.get(mode, "Koodo 章节")
 
 

@@ -55,6 +55,7 @@
   {content}
   ```
   可用占位符：`{parent}` 父笔记（章=书名）、`{book}` / `{bookKey}` / `{chapter}` / `{title}` / `{num}` / `{level}` / `{index}` / `{count}` 条数 / `{tags}` / `{file}`、`{jumplink}`（Koodo `open-note?noteKey=…`，取该文件范围第一条高亮/标注的 key）、`{noteKey}` / `{highlight_key}` / `{highlightKey}`（同一个 key，取阅读顺序第一条有文本的高亮）、`{date}`（最新阅读日，默认）、`{date_latest}`（同 `{date}`）、`{date_earliest}`（最早阅读日）、`{today}` 生成当天、`{booklink}` 原书链接。`{jumplink}` / `{highlight_key}` 为空时含该占位符的 frontmatter 行会整行省略；frontmatter 里可以随意加属性和占位符。
+- 章节目录来自书文件**自带的目录**（和 Koodo 看到的一致），优先顺序：EPUB3 `nav`（`epub:type="toc"`）→ EPUB2 `ncx` → 两者都没有才扫正文 `h1~h6` 兜底；`nav` 只有 1 条（只写了书名/封面的坏 nav）时也退回 `ncx`。合并本按 `META-INF/container.xml` 找根 OPF，不再抓错子书。目录条目里的 `#锚点` 用来定节内位置；同一文档多条目录项没有锚点或锚点失效时，按标题文字在文档里从上一位置往后找，仍找不到就沿用上一位置。每条标注先按 `cfi.chapterDocIndex`（其次 `chapterIndex`）确定所在正文文档并找文本位置，再二分落到该文档里「最近的前一个目录项」（同位置取最深的一节）；本文档第一条目录项之前的标注归到上一个目录项。PDF 仍按 PDF 内嵌书签。
 - 文件名默认 `{num} {chapter}.md`；正文每条标注按 `tag_presets` 颜色映射加标签，颜色/标签名改设置即跟随。
 - 块链接别名（设置 `linkAliasMode`）：`none` 不使用别名；`file-heading` 文件名-最近的父标题（没有则文件名）；`book-file-heading`（默认）书名-文件名-最近的父标题（没有则书名-文件名）；`heading` 最近的父标题（没有则文件名）。「最近的父标题」= 生成笔记里该条标注上方最近的 Markdown 小标题（由 `--locate` 从生成文件向上扫描得到）。别名里的 `|` 会替换成 `-`、`[` `]` 换成括号；块引用不加别名。
 - 块 ID：默认（设置项 `blockIds`，默认开）每条标注的高亮段末尾写一个 `^k-<noteKey>`（在 `#标签` 之后；只有批注没有划线文本时写在最后一条批注末尾），noteKey 是 Koodo 的毫秒时间戳，跨同步稳定。阅读视图不显示；编辑 / 实时预览里由插件 `styles.css` 默认透明，光标移到该行（或悬停）才淡显。关掉后新同步的笔记不再写入块 ID（已有 ID 不自动删除，手改保护的文件仍会被跳过），此时「跳转到笔记」只打开文件、「复制块链接 / 引用」不可用。旧版本生成的笔记需重新同步一次才会有块 ID。
@@ -151,6 +152,7 @@ npm run typecheck
 - 块 ID 只在（重新）同步且设置 `blockIds` 开启时写入：旧版本生成的笔记、被手改跳过或 `koodo_locked` 的文件没有块 ID，跳转只打开文件，「复制块链接 / 引用」会提示需重新同步；纯批注（无划线文本）条目的块 ID 落在批注末尾，跳转会定位到批注。
 - 强制覆盖只对手改（hash 对不上）与未托管（existing）文件生效；`koodo_locked: true` 仍按锁定处理（遗留属性）。开启后预览、确认导入、书架导入与「同步所有书籍」都会覆盖。
 - 模板默认放在库根目录 `Koodo Reader Sync/template.md`；插件更新不会覆盖你改过的模板，删掉后下次同步会重新释放默认模板。
+- 目录规则改为读书自带目录（nav/ncx）后：旧版按正文标题建出来的笔记，第一次用新版本同步会按新目录重算——文件名相同但内容变了记为「更新」；新目录里已经不存在的机器生成旧文件移到 `.trash/koodo-sync/<bookKey>/`（手改过 / `koodo_locked` 的保留并计入「保留」）。建议先在详情页点一次 **预览导入** 看将新建 / 更新 / 移回收站的数量再确认。
 - Koodo 2.5.x 的书架 / 进度来自 Electron localStorage；Koodo 完全没启动过或删掉该目录时会退回旧 `config.json`（可能不完整）。
 - 书架上点卡片本体 = 进入插件内单书详情页；外部 Detail 页（来自 `up`）在 `…` 菜单「打开 Detail 页」里，尚无 Detail 页时只提示，不会自动建空页。
 - 「已手改」只统计 state hash 与磁盘内容不一致的生成文件；`koodo_locked: true` 的文件单独算「锁定」。
