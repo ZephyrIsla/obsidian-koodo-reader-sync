@@ -63,6 +63,12 @@ export const en = {
   'settings.depth.name': 'Default split depth',
   'settings.depth.desc':
     '1 = one note per top-level chapter. 2 = sub-sections become separate notes too. Can be overridden per book later.',
+  'settings.filenameNumbering.name': 'Add section numbers to file names (replace original serial names)',
+  'settings.filenameNumbering.desc': 'On (default): normalise the number prefix of file names — 第X章 / 第一讲 / Chapter N become digits, Chinese ordinals like 一 二 三 are removed, matter before the first numbered chapter gets 0, 0.1, 0.2…, and back matter continues after the last chapter number (keeps Breadcrumbs ordering by file name correct). Off: file names keep the original book title text as-is (e.g. 第一章 … / 一 …), with no numbering.',
+  'settings.trashMode.name': 'Where to move obsolete files after granularity changes',
+  'settings.trashMode.desc': 'What happens to old notes removed after a granularity change. The OS recycle bin (default) keeps them out of the vault so Breadcrumbs no longer sees them; the old .trash/koodo-sync/ mode stays inside the vault and is still picked up by Breadcrumbs as extra nodes.',
+  'settings.trashMode.recycle': 'OS recycle bin (default)',
+  'settings.trashMode.vault': 'Vault .trash/koodo-sync/',
   'settings.preset.name': 'Default tag preset',
   'settings.preset.desc': 'Maps highlight colors to tags when a book has no override.',
   'settings.presetsJson.name': 'Tag presets (advanced JSON)',

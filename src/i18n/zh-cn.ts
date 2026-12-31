@@ -61,6 +61,12 @@ export const zhCn: Record<MessageKey, string> = {
   'settings.depth.name': '默认拆到第几级',
   'settings.depth.desc':
     '1 = 顶层章节各一文件；2 = 小节也单独成文件。之后可以按书单独设置。',
+  'settings.filenameNumbering.name': '文件名加上编号（替换原书序列名）',
+  'settings.filenameNumbering.desc': '开启（默认）：文件名开头的编号统一重排——「第X章 / 第一讲 / Chapter N」换成数字、「一 二 三」这种中文序号去掉、正式章节之前的内容用 0、0.1、0.2… 标、后记等章节之后的内容接着章节号顺延（保证 Breadcrumbs 等按文件名排序正确）。关闭：文件名用原书标题原样写（如「第一章 心流…」「一 商的兴起」），不加编号。',
+  'settings.trashMode.name': '颗粒度变更后的废弃文件去向',
+  'settings.trashMode.desc': '调颗粒度 / 删章后，旧的多余笔记文件怎么处理。移到系统回收站（默认）后库里看不到，Breadcrumbs 也不会再把它当节点；旧的 .trash/koodo-sync/ 方式留在库里，Breadcrumbs 仍能识别到（会产生多余节点）。',
+  'settings.trashMode.recycle': '移到系统回收站（默认）',
+  'settings.trashMode.vault': '移到库内 .trash/koodo-sync/',
   'settings.preset.name': '默认标签预设',
   'settings.preset.desc': '书没有单独指定时，用它决定高亮颜色对应哪些标签。',
   'settings.presetsJson.name': '标签预设（进阶，JSON）',

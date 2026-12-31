@@ -65,6 +65,13 @@ DEFAULT_CONFIG = {
     #         {book} / {level} / {index}/{index:02d} / {parent}
     "book_folder": "{book}",   # 留空 "" = 不建书名子文件夹
     "filename": "{num} {chapter}",
+    # 文件名是否替换原书序列名并加编号前缀（第X章/第一讲→数字、一到十序号去掉、前附 0/0.1…、后记顺延；默认开）
+    # 关掉则文件名直接用原书标题（如「第一章 心流…」「一 商的兴起」），不加编号
+    "filename_numbering": True,
+    # 颗粒度变更 / 删章后的废弃文件去向：
+    #   recycle = 系统回收站（默认；Breadcrumbs 不会再把 .trash 里的旧文件当节点）
+    #   vault   = 库内 .trash/koodo-sync/<bookKey>/（旧行为）
+    "trash_mode": "recycle",
 
     # ---------------- frontmatter（属性）
     # 一行一个，原样写进 YAML 头部；空数组 [] = 完全不写 frontmatter
@@ -141,6 +148,8 @@ up:
 jump: "{jumplink}"
 highlights: {count}
 date: {date}
+same: [{same}]
+next: [{next}]
 ---
 {content}
 """
@@ -484,7 +493,8 @@ def cn2int(s):
     return total + section
 
 
-CN_CHAPTER = re.compile(r"^第\s*([0-9]+|[零一二两三四五六七八九十百]+)\s*(?:部分|[章节節回卷部篇])")
+CN_CHAPTER = re.compile(r"^第\s*([0-9]+|[零一二两三四五六七八九十百]+)\s*(?:部分|[章节節回卷部篇讲講课課]|单元|單元)")
+CN_ORD = re.compile(r"^\s*(?:[（(【\[]\s*([零一二两三四五六七八九十百]{1,3})\s*[）)】\]]|([零一二两三四五六七八九十百]{1,3})\s*(?:[、，,．.:：]|[\s\u3000]+))\s*")
 EN_CHAP = re.compile(r"^(?:chapter|chap\.?)\s*([0-9]+)", re.I)
 DEC_TITLE = re.compile(r"^([0-9]+(?:\.[0-9]+)+)\s*")
 DEC_SPACED = re.compile(r"^([0-9]+(?:\s*[.．]\s*[0-9]+)+)\s*[.、]?\s*")
@@ -513,6 +523,75 @@ def split_num(title):
     if m:
         return m.group(1), t
     return None, t
+
+
+def strip_cn_ordinal(title):
+    """'一 商的兴起' → '商的兴起'；'（二）xxx' → 'xxx'；'三、xxx' → 'xxx'。
+    不是「中文序号 + 分隔符（空格/顿号/括号）」开头就返回 None（一带一路、两个 这类词不动）。"""
+    t = (title or "").strip()
+    m = CN_ORD.match(t)
+    if not m:
+        return None
+    rest = t[m.end():].strip(TRIM)
+    return rest or None
+
+
+def _strip_dup_serial(rest, num):
+    """去掉 rest 开头和 num 重复的序列名：('第1章 逻辑学的基本概念','1') → '逻辑学的基本概念'；
+    ('1.1 什么是逻辑学','1.1') → '什么是逻辑学'（防止「1 第1章 …」「1.1 1.1 …」这种双编号）。"""
+    if not rest or num is None:
+        return rest
+    want = str(num).strip()
+    if not want:
+        return rest
+    for _ in range(2):
+        t = (rest or "").strip()
+        m = CN_CHAPTER.match(t)
+        if m:
+            n = cn2int(m.group(1))
+            if n is not None and str(n) == want:
+                r2 = t[m.end():].strip(TRIM)
+                if r2:
+                    rest = r2
+                    continue
+        matched = False
+        for pat in (DEC_SPACED, EN_CHAP, DEC_TITLE, LEAD_NUM):
+            m = pat.match(t)
+            if m:
+                g = re.sub(r"\s+", "", m.group(1)) if pat is DEC_SPACED else m.group(1)
+                if g == want:
+                    r2 = t[m.end():].strip(TRIM)
+                    if r2:
+                        rest = r2
+                        matched = True
+                break
+        if not matched:
+            break
+    return rest
+
+
+SELF_ORDER_RE = re.compile(
+    r"^(?:"
+    r"[A-Za-z]\s*(?:篇|部|卷|章|节|節|講|讲|辑|輯|编|編)"
+    r"|[A-Za-z][\.、:：)）]\s*\S"
+    r"|(?:part|book|volume|vol\.?|section|sec\.?|unit|appendix)\b"
+    r"|[IVXLCDM]{1,5}[\.、:：]\s*\S"
+    r")", re.I)
+
+
+def is_self_ordered_title(title):
+    """标题自己就带可按文件名排序的标号（A篇 / B篇 / Part I / SECTION A / I. …）→ 不再加编号、不改名"""
+    return bool(SELF_ORDER_RE.match((title or "").strip()))
+
+
+def _num_key(num):
+    parts = str(num or "").split(".")
+    out = []
+    for p in parts:
+        if not p.isdigit():
+            return None
+        out.append(int(p))
+    return tuple(out) if out else None
 
 
 def html_text(raw):
@@ -891,6 +970,12 @@ class Node:
     def __init__(self, level, title, doc, pos):
         self.level, self.title, self.doc, self.pos = level, title, doc, pos
         n, rest = split_num(title)
+        if n is None:
+            ord_rest = strip_cn_ordinal(title)
+            if ord_rest:
+                rest = ord_rest
+        else:
+            rest = _strip_dup_serial(rest, n)
         self.num, self.rest = n, rest
         self.parent, self.children, self.recs = None, [], []
         self.idx, self.file, self.has_recs = 0, None, False
@@ -1501,19 +1586,134 @@ def assign_pdf_records(flat, recs):
     return hit, miss
 
 
+CJK_RE = re.compile(r"[\u4e00-\u9fff]")
+
+
+def _int_lead(num):
+    m = re.match(r"\d+", str(num or ""))
+    return int(m.group(0)) if m else None
+
+
 def number_nodes(roots):
-    """编号：有「第X章」就用书里的号；没有就空着；子节用 父号.序号"""
-    def walk(node, parent_num, seq):
-        if node.num is None:
-            node.num = f"{parent_num}.{seq}" if parent_num else None
-        node.has_recs = bool(node.recs)
-        for i, c in enumerate(node.children, 1):
-            walk(c, node.num if node.num is not None else "", i)
-            if c.has_recs:
-                node.has_recs = True
+    """给节点编号（文件名前缀用，保证同层级编号严格顺延、按文件名排序与目录树阅读顺序一致）。
+
+    1) 标题自带编号的（第X章/讲/节/部分/篇/卷/单元、Chapter N、1.2、01 xxx…）先用书里的号；
+       同层级里如果后面的号 <= 前一个（比如章末「第1章概要」解析出的 1 排到 1.6 后面）→ 作废重排；
+    2) 「含汉字」且不是自排序标题（A篇 / B篇 / Part I / SECTION A 这类原样保留）的没号节点自动补号：
+       * 正式章节之前：顶层 0、0.1、0.2…；挂在已编号父节点下的用 父号.1、父号.2…；
+       * 同层级接在上一个编号后面顺延（4.6 之后是 4.7；独立整数系列 8 之后是 9）；
+       * 整本书正式章节之后（后记 / 参考文献…）：接着最后一个章节号顺延（10 之后 11、12…）；
+       * 同层级两个带号节点之间插入的：接在前一个号后面（1.1，不撞后面的 2）；
+       * 整本书都没有带号节点时：顶层按 0、0.1、0.2… 顺排；
+    3) 纯英文等不含汉字的无号标题保持不编号（Part I / SECTION A 之类原样）。
+    """
+    def has_cjk(n):
+        return bool(CJK_RE.search(n.title or ""))
+
+    # ---- 1) 同层级显式编号校验：必须严格递增，否则作废当没号
+    def validate(ch):
+        prev = None
+        for c in ch:
+            if c.num is not None:
+                k = _num_key(c.num)
+                if k is None or (prev is not None and k <= prev):
+                    c.num = None
+                else:
+                    prev = k
+            if c.children:
+                validate(c.children)
+
+    validate(roots)
+
+    # ---- 预计算先序序号 / 正式章节范围
+    pre = []
+
+    def collect(n):
+        pre.append(n)
+        for c in n.children:
+            collect(c)
 
     for r in roots:
-        walk(r, "", 0)
+        collect(r)
+    pre_pos = {id(n): i for i, n in enumerate(pre)}
+    formal_idx = [i for i, n in enumerate(pre) if n.num is not None]
+    last_f = formal_idx[-1] if formal_idx else -1
+    last_formal_num = pre[last_f].num if last_f >= 0 else None
+
+    def assign(ch, pnum, is_root):
+        prev = None            # 上一个分到号的兄弟编号
+        front_k, front_first = 0, False
+        after_cont = None
+        for i, c in enumerate(ch):
+            if c.num is not None:
+                prev = c.num
+                continue
+            if not has_cjk(c) or is_self_ordered_title(c.title):
+                continue
+            if is_root:
+                if last_f >= 0 and pre_pos[id(c)] > last_f:
+                    # 整本书正式章节之后（后记 / 参考文献…）：接着最后一个章节号顺延
+                    if after_cont is None:
+                        after_cont = (_int_lead(last_formal_num) or 0) + 1
+                    c.num = str(after_cont)
+                    after_cont += 1
+                elif not front_first:
+                    front_first, front_k = True, 1
+                    c.num = "0"
+                else:
+                    c.num = f"0.{front_k}"
+                    front_k += 1
+                prev = c.num
+                continue
+            if prev is None:
+                # 本层第一个带号节点之前：挂在已编号父节点下用 父号.1…；否则 0 / 0.1…
+                if pnum is not None:
+                    front_k += 1
+                    c.num = f"{pnum}.{front_k}"
+                elif not front_first:
+                    front_first, front_k = True, 1
+                    c.num = "0"
+                else:
+                    c.num = f"0.{front_k}"
+                    front_k += 1
+                prev = c.num
+                continue
+            # 接在上一个编号后面顺延
+            cand = None
+            if pnum is not None and prev.startswith(pnum + "."):
+                comps = prev[len(pnum) + 1:].split(".")
+                if comps and comps[-1].isdigit():
+                    cand = f"{pnum}.{int(comps[-1]) + 1}"
+            if cand is None:
+                cand = str((_int_lead(prev) or 0) + 1)
+            # 后面紧跟着的显式编号若会撞号/更小 → 改成挂在 prev 下面（1.1 / 1.1.1）
+            nxt = next((x for x in ch[i + 1:] if x.num is not None), None)
+            if nxt is not None:
+                nk, ck = _num_key(nxt.num), _num_key(cand)
+                if nk is not None and ck is not None and ck >= nk:
+                    cand = f"{prev}.1"
+                    for k in range(1, 100):
+                        cand2 = f"{prev}.{k}"
+                        ck2 = _num_key(cand2)
+                        if ck2 is None or ck2 < nk:
+                            cand = cand2
+                            break
+            c.num = cand
+            prev = c.num
+        for c in ch:
+            assign(c.children, c.num, False)
+
+    assign(roots, None, True)
+
+    def rec_marks(n):
+        n.has_recs = bool(n.recs)
+        for c in n.children:
+            rec_marks(c)
+            if c.has_recs:
+                n.has_recs = True
+
+    for r in roots:
+        rec_marks(r)
 
 
 def index_nodes(roots):
@@ -1726,6 +1926,52 @@ def subtree_blocks(node, cfg, base_level):
     return blocks, count, tags
 
 
+def file_neighbors(picked):
+    """算 same / next 两组邻居（只算 picked 里成了文件的节点）。
+
+    - same：同层级文件（同一个「最近的文件祖先」下的其它文件，按树顺序，不含自己）
+    - next：先放「下一级的第一个文件」（该节点下面最近的第一个文件），再放「同层级的下一个文件」
+    返回 ({id(node): [node...]}, {id(node): [node...]})
+    """
+    pset = set(picked)
+
+    def fparent(n):
+        p = n.parent
+        while p is not None and p not in pset:
+            p = p.parent
+        return p
+
+    ordered = sorted(picked, key=lambda n: n.idx)
+    groups, under = defaultdict(list), defaultdict(list)
+    for n in ordered:
+        groups[id(n.parent)].append(n)          # same：同一树父节点下的兄弟文件
+        under[id(fparent(n))].append(n)         # under：最近的文件祖先 → 它下面的文件
+    same_map, next_map = {}, {}
+    for n in ordered:
+        sibs = groups[id(n.parent)]
+        i = sibs.index(n)
+        nxt = []
+        kids = under.get(id(n)) or []
+        if kids:
+            nxt.append(kids[0])                 # 1) 下一级的第一个文件
+        if i + 1 < len(sibs):
+            nxt.append(sibs[i + 1])             # 2) 同层级的下一个文件
+        same_map[id(n)] = [x for x in sibs if x is not n]
+        next_map[id(n)] = nxt
+    return same_map, next_map
+
+
+def links_value(nodes):
+    """[node...] → '"[[a]]", "[[b]]"'（填进模版 same: [{same}] / next: [{next}] 里）"""
+    out = []
+    for x in nodes or []:
+        f = x.file or ""
+        nm = f[:-3] if f.lower().endswith(".md") else f
+        if nm:
+            out.append('"[[%s]]"' % nm.replace('"', "'"))
+    return ", ".join(out)
+
+
 class _Soft(dict):
     def __missing__(self, k):
         return ""
@@ -1744,10 +1990,16 @@ def render_frontmatter(cfg, ctx):
         return ""
     out = []
     for ln in lines:
+        s = str(ln)
         # 跳转链接取不到（这篇没有标注）就整行不写，别留个空属性
-        if "{jumplink}" in str(ln) and not ctx.get("jumplink"):
+        if "{jumplink}" in s and not ctx.get("jumplink"):
             continue
-        out.append(fill(str(ln), ctx))
+        # same / next 没有邻居时整行不写（别留 same: [] 这种空属性）
+        if "{same}" in s and not ctx.get("same"):
+            continue
+        if "{next}" in s and not ctx.get("next"):
+            continue
+        out.append(fill(s, ctx))
     if not out:
         return ""
     return "---\n" + "\n".join(out) + "\n---\n"
@@ -1829,6 +2081,10 @@ def render_document(cfg, ctx, blocks):
             if "{jumplink}" in ln and not ctx.get("jumplink"):
                 continue
             if "{highlight_key}" in ln and not ctx.get("highlight_key"):
+                continue
+            if "{same}" in ln and not ctx.get("same"):
+                continue
+            if "{next}" in ln and not ctx.get("next"):
                 continue
             out.append(fill(ln, ctx))
         if out:
@@ -2406,10 +2662,11 @@ def run(books, names, cfg, chosen, want_map=None, dry=False, force=False):
             print(f"  拆分方式：默认拆到第 {int(cfg.get('depth') or 1)} 级")
 
         # 先给每个要成文件的节点定文件名（up 链接要用到）
+        numbering = bool(cfg.get("filename_numbering", True))
         for n in picked:
             raw = fill(cfg["filename"], {
-                "num": n.num if n.num is not None else "",
-                "chapter": safe_name(n.rest),
+                "num": (n.num if n.num is not None else "") if numbering else "",
+                "chapter": safe_name(n.rest if numbering else n.title),
                 "title": safe_name(n.title),
                 "book": safe_name(book_name),
                 "level": n.level,
@@ -2426,6 +2683,7 @@ def run(books, names, cfg, chosen, want_map=None, dry=False, force=False):
             n.file = raw
 
         booklink = resolve_book_link(cfg, bk)
+        same_map, next_map = file_neighbors(picked)
 
         for n in picked:
             blocks, count, tags = subtree_blocks(n, cfg_local, n.level)
@@ -2460,6 +2718,8 @@ def run(books, names, cfg, chosen, want_map=None, dry=False, force=False):
                 "today": today,
                 "tags": ", ".join(tags),
                 "file": n.file[:-3],
+                "same": links_value(same_map.get(id(n))),
+                "next": links_value(next_map.get(id(n))),
             }
             content = render_document(cfg, ctx, blocks)
             status = write_file(os.path.join(target, n.file), content,

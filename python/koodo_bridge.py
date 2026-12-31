@@ -15,11 +15,13 @@
 只读 Koodo 数据；写只写到 Obsidian 库里的目标文件夹和 state 文件。
 """
 import argparse
+import ctypes
 import hashlib
 import json
 import os
 import re
 import sqlite3
+import subprocess
 import sys
 import time
 import traceback
@@ -325,6 +327,47 @@ def write_state(path, state):
     with open(tmp, "w", encoding="utf-8", newline="\n") as f:
         json.dump(state, f, ensure_ascii=False, indent=1)
     os.replace(tmp, path)
+
+
+# ---------------------------------------------------------------- 回收站 / 丢弃
+
+class _SHFILEOPSTRUCTW(ctypes.Structure):
+    """SHFILEOPSTRUCTW（全平台可定义；只在 Windows 上真正调用）"""
+    _fields_ = [("hwnd", ctypes.c_void_p), ("wFunc", ctypes.c_uint),
+                ("pFrom", ctypes.c_wchar_p), ("pTo", ctypes.c_wchar_p),
+                ("fFlags", ctypes.c_ushort), ("fAnyOperationsAborted", ctypes.c_int),
+                ("hNameMappings", ctypes.c_void_p), ("lpszProgressTitle", ctypes.c_wchar_p)]
+
+
+def _win_recycle(path):
+    """Windows：SHFileOperationW + FOF_ALLOWUNDO → 移入系统回收站（纯 ctypes，无第三方库）"""
+    op = _SHFILEOPSTRUCTW()
+    op.hwnd = None
+    op.wFunc = 3                     # FO_DELETE
+    op.pFrom = os.path.abspath(path) + "\0\0"
+    op.pTo = None
+    op.fFlags = 0x0040 | 0x0010 | 0x0004 | 0x0400   # ALLOWUNDO | NOCONFIRMATION | SILENT | NOERRORUI
+    try:
+        res = ctypes.windll.shell32.SHFileOperationW(ctypes.byref(op))
+    except Exception:
+        return False
+    return res == 0 and not os.path.exists(path)
+
+
+def os_trash(path):
+    """把单个文件移到系统回收站（macOS Finder / Linux gio trash / Windows 回收站）。失败返回 False。"""
+    try:
+        if os.name == "nt":
+            return _win_recycle(path)
+        if sys.platform == "darwin":
+            r = subprocess.run(["osascript", "-e",
+                                'tell application "Finder" to delete (POSIX file "%s" as alias)' % path.replace('"', '\\"')],
+                               capture_output=True, timeout=20)
+            return r.returncode == 0 and not os.path.exists(path)
+        r = subprocess.run(["gio", "trash", "--", path], capture_output=True, timeout=20)
+        return r.returncode == 0 and not os.path.exists(path)
+    except Exception:
+        return False
 
 
 # ---------------------------------------------------------------- Koodo 配置
@@ -1100,11 +1143,12 @@ def cmd_job(args, cfg):
             res["mode"] = mode
 
             # 文件名（和旧 run() 一致）
+            numbering = bool(cfg2.get("filename_numbering", True))
             used = set()
             for n in picked:
                 raw = K.fill(cfg2["filename"], {
-                    "num": n.num if n.num is not None else "",
-                    "chapter": K.safe_name(n.rest),
+                    "num": (n.num if n.num is not None else "") if numbering else "",
+                    "chapter": K.safe_name(n.rest if numbering else n.title),
                     "title": K.safe_name(n.title),
                     "book": K.safe_name(bname),
                     "level": n.level,
@@ -1120,6 +1164,7 @@ def cmd_job(args, cfg):
                 used.add(raw.lower())
                 n.file = raw
             planned_names = {n.file for n in picked}
+            same_map, next_map = K.file_neighbors(picked)
 
             preset = ((cfg2.get("book_overrides") or {}).get(bname) or {}).get("tag_preset") or cfg2.get("tag_preset")
             cfg_local = dict(cfg2)
@@ -1165,6 +1210,8 @@ def cmd_job(args, cfg):
                     "today": today,
                     "tags": ", ".join(tags),
                     "file": n.file[:-3],
+                    "same": K.links_value(same_map.get(id(n))),
+                    "next": K.links_value(next_map.get(id(n))),
                 }
                 content = K.render_document(cfg2, ctx, blocks)
 
@@ -1268,18 +1315,25 @@ def cmd_job(args, cfg):
                         new_files[fn] = info
                         continue
                     if old is not None and prev_hash and sha1_text(old) == prev_hash and clean_obsolete:
-                        try:
-                            trash = os.path.join(vault, ".trash", "koodo-sync", bk)
-                            os.makedirs(trash, exist_ok=True)
-                            dst = os.path.join(trash, time.strftime("%H%M%S-") + fn)
-                            os.replace(fp, dst)
+                        mode = str(cfg2.get("trash_mode") or "recycle").lower()
+                        done = False
+                        if mode != "vault":
+                            done = os_trash(fp)          # 默认：系统回收站（Breadcrumbs 看不到）
+                        if not done:
+                            try:                         # vault 模式，或系统回收站不可用时兜底
+                                trash = os.path.join(vault, ".trash", "koodo-sync", bk)
+                                os.makedirs(trash, exist_ok=True)
+                                dst = os.path.join(trash, time.strftime("%H%M%S-") + fn)
+                                os.replace(fp, dst)
+                                done = True
+                            except Exception as e:
+                                res["obsolete_kept"].append(fn)
+                                res["errors"].append(f"cleanup {fn}: {e}")
+                                totals["obsolete_kept"] += 1
+                                new_files[fn] = info
+                        if done:
                             res["obsolete_removed"].append(fn)
                             totals["obsolete_removed"] += 1
-                        except Exception as e:
-                            res["obsolete_kept"].append(fn)
-                            res["errors"].append(f"cleanup {fn}: {e}")
-                            totals["obsolete_kept"] += 1
-                            new_files[fn] = info
                     else:
                         res["obsolete_kept"].append(fn)
                         totals["obsolete_kept"] += 1

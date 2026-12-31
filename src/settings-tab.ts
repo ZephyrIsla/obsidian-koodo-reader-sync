@@ -194,6 +194,16 @@ export class KoodoSyncSettingTab extends PluginSettingTab {
       });
 
     new Setting(containerEl)
+      .setName(t('settings.filenameNumbering.name'))
+      .setDesc(t('settings.filenameNumbering.desc'))
+      .addToggle((tg) => {
+        tg.setValue(s.filenameNumbering).onChange(async (v) => {
+          s.filenameNumbering = v;
+          await plugin.saveSettings();
+        });
+      });
+
+    new Setting(containerEl)
       .setName(t('settings.preset.name'))
       .setDesc(t('settings.preset.desc'))
       .addDropdown((dd) => {
@@ -250,6 +260,19 @@ export class KoodoSyncSettingTab extends PluginSettingTab {
       .addToggle((tg) => {
         tg.setValue(s.blockIds).onChange(async (v) => {
           s.blockIds = v;
+          await plugin.saveSettings();
+        });
+      });
+
+    new Setting(containerEl)
+      .setName(t('settings.trashMode.name'))
+      .setDesc(t('settings.trashMode.desc'))
+      .addDropdown((dd) => {
+        dd.addOption('recycle', t('settings.trashMode.recycle'));
+        dd.addOption('vault', t('settings.trashMode.vault'));
+        dd.setValue(s.trashMode);
+        dd.onChange(async (v) => {
+          s.trashMode = v === 'vault' ? 'vault' : 'recycle';
           await plugin.saveSettings();
         });
       });

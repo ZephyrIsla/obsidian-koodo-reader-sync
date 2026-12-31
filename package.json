@@ -1,6 +1,6 @@
 {
   "name": "koodo-reader-sync",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Import highlights and notes from Koodo Reader into chapter notes, with a shelf and notes panel.",
   "main": "main.js",
   "scripts": {

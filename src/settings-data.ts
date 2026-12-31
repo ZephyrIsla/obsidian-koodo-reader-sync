@@ -25,6 +25,8 @@ export type ShelfSortKey = 'progress' | 'recent' | 'name';
 export type ShelfSortOrder = 'asc' | 'desc';
 /** 复制块链接时链接别名的拼法（见 README） */
 export type LinkAliasMode = 'none' | 'file-heading' | 'book-file-heading' | 'heading';
+/** 颗粒度变更 / 删章后的废弃文件去向：系统回收站（默认）/ 库内 .trash/koodo-sync */
+export type TrashMode = 'recycle' | 'vault';
 
 export interface KoodoSyncSettings {
   language: LanguageSetting;
@@ -44,6 +46,10 @@ export interface KoodoSyncSettings {
   blockIds: boolean;
   /** 复制块链接的别名模式；默认 'book-file-heading'（书名-文件名-最近的父标题） */
   linkAliasMode: LinkAliasMode;
+  /** 文件名是否替换原书序列名并加编号前缀（默认开；关掉用原书标题、不加编号） */
+  filenameNumbering: boolean;
+  /** 颗粒度变更后的废弃文件去向；默认 'recycle'（系统回收站） */
+  trashMode: TrashMode;
   tagPreset: string;
   tagPresets: TagPresets;
   autoSync: boolean;
@@ -71,6 +77,8 @@ export const DEFAULT_SETTINGS: KoodoSyncSettings = {
   createEmptyLeaf: false,
   blockIds: true,
   linkAliasMode: 'book-file-heading',
+  filenameNumbering: true,
+  trashMode: 'recycle',
   tagPreset: 'semantic',
   tagPresets: DEFAULT_TAG_PRESETS,
   autoSync: false,
@@ -150,6 +158,8 @@ export function normalizeSettings(raw: any): KoodoSyncSettings {
       r.linkAliasMode === 'none' || r.linkAliasMode === 'file-heading' || r.linkAliasMode === 'heading'
         ? r.linkAliasMode
         : 'book-file-heading',
+    filenameNumbering: r.filenameNumbering === undefined ? true : !!r.filenameNumbering,
+    trashMode: r.trashMode === 'vault' ? 'vault' : 'recycle',
     tagPreset: preset,
     tagPresets: presets,
     autoSync: !!r.autoSync,
