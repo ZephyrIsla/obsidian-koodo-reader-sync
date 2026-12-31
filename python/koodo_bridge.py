@@ -201,6 +201,22 @@ def sha1_text(s):
     return hashlib.sha1(s.encode("utf-8")).hexdigest()
 
 
+def book_file_hint(paths, key):
+    """Koodo 书库目录里没有 <key>.<ext> 时，退回 books.db 记的原书路径
+    （Koodo 没把文件收进 book/ 的书，如部分导入的书）。返回 "" 表示不用兜底。"""
+    if K.find_book_file(paths.get("book_dir"), key):
+        return ""
+    p = ""
+    try:
+        con = connect_ro(paths["books_db"])
+        row = con.execute("SELECT path FROM books WHERE key=?", (key,)).fetchone()
+        con.close()
+        p = (row[0] if row else "") or ""
+    except Exception:
+        return ""
+    return p if p and os.path.exists(p) else ""
+
+
 def load_books_meta(books_db):
     meta = {}
     if not os.path.exists(books_db):
@@ -897,6 +913,7 @@ def cmd_toc(args, cfg):
     bm = meta.get(args.key) or {}
     cfg2 = dict(cfg)
     cfg2["book_dir"] = paths["book_dir"]
+    cfg2["book_file"] = book_file_hint(paths, args.key)
     books, names = K.group_by_book(recs)
     names[args.key] = bm.get("name") or (recs[0]["bookName"] if recs else "未命名")
     if args.key not in books:
@@ -1070,6 +1087,7 @@ def cmd_job(args, cfg):
             book_recs = by_book.get(bk) or []
             books, names2 = K.group_by_book(book_recs)
             cfg2 = dict(cfg)
+            cfg2["book_file"] = book_file_hint(paths, bk)
             if bk not in books:
                 books[bk] = {}
             roots, flat, mode = K.prepare_book(books, names, bk, cfg2)

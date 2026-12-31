@@ -551,6 +551,11 @@ class _Norm:
 def doc_headings(raw):
     """(纯文本, [{'level','text','pos'}]) —— pos 是纯文本里的偏移"""
     text = html_text(raw)
+    return text, _headings_from_text(raw, text)
+
+
+def _headings_from_text(raw, text):
+    """纯文本已算好时只扫标题标签（和 doc_headings 返回的列表一致）"""
     n = _Norm(text)
     out, cursor = [], 0
     for m in HEAD_RE.finditer(raw):
@@ -565,16 +570,18 @@ def doc_headings(raw):
             continue
         out.append({"level": int(m.group(1)), "text": name, "pos": n.map[i]})
         cursor = i + len(nd)
-    return text, out
+    return out
 
 
-def find_book_file(book_dir, key):
-    if not book_dir or not os.path.isdir(book_dir):
-        return None
-    for ext in (".epub", ".pdf", ".mobi", ".azw3", ".txt"):
-        p = os.path.join(book_dir, key + ext)
-        if os.path.exists(p):
-            return p
+def find_book_file(book_dir, key, hint=""):
+    """先找 Koodo 书库目录 <bookKey>.<ext>；没有就从 hint（books.db 里记的原书路径）找"""
+    if book_dir and os.path.isdir(book_dir):
+        for ext in (".epub", ".pdf", ".mobi", ".azw3", ".txt"):
+            p = os.path.join(book_dir, key + ext)
+            if os.path.exists(p):
+                return p
+    if hint and os.path.exists(hint):
+        return hint
     return None
 
 
@@ -887,6 +894,200 @@ class Node:
         return f"<Node L{self.level} {self.title!r}>"
 
 
+_TOC_CN_NUM = "零一二两三四五六七八九十百"
+_TOC_NUM_WORDS = {
+    "zero": "0", "one": "1", "two": "2", "three": "3", "four": "4", "five": "5",
+    "six": "6", "seven": "7", "eight": "8", "nine": "9", "ten": "10",
+    "eleven": "11", "twelve": "12", "thirteen": "13", "fourteen": "14", "fifteen": "15",
+    "sixteen": "16", "seventeen": "17", "eighteen": "18", "nineteen": "19", "twenty": "20",
+}
+_TOC_ROMAN = {"i": "1", "ii": "2", "iii": "3", "iv": "4", "v": "5", "vi": "6",
+              "vii": "7", "viii": "8", "ix": "9", "x": "10"}
+_TOC_TENS = {"twenty": 20, "thirty": 30, "forty": 40, "fifty": 50, "sixty": 60,
+             "seventy": 70, "eighty": 80, "ninety": 90}
+_TOC_UNITS = {"one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6,
+              "seven": 7, "eight": 8, "nine": 9}
+_TOC_TEENS = {"ten": 10, "eleven": 11, "twelve": 12, "thirteen": 13, "fourteen": 14,
+              "fifteen": 15, "sixteen": 16, "seventeen": 17, "eighteen": 18, "nineteen": 19}
+# 目录/版权/扉页这类「家具页」：目录项本身保留，但不再往它里面加正文标题
+_TOC_FURNITURE = {
+    "目录", "目錄", "总目录", "總目錄", "contents", "tableofcontents", "版权信息", "版权页",
+    "版權信息", "版权申明", "copyright", "cover", "封面", "封底", "titlepage", "扉页",
+    "書名頁", "书名页", "dedication", "献词", "题献", "alsoby", "版权", "coverpage",
+}
+_TOC_FURN_TOKENS = {
+    "目录", "目錄", "总目录", "總目錄", "contents", "content", "table", "of", "版权信息",
+    "版权页", "版權信息", "版权申明", "copyright", "cover", "封面", "封底", "titlepage",
+    "title", "page", "扉页", "書名頁", "书名页", "dedication", "献词", "题献", "alsoby",
+    "版权", "coverpage",
+}
+_TOC_CAP_RE = re.compile(
+    r"^\s*[（(【\[]?\s*(?:表|圖|图|Figure|Fig\.?|Table|Tab\.?|Chart|Illustration|Map|Diagram|圖表|图表)"
+    r"\s*[0-9０-９一二三四五六七八九十]", re.I)
+_TOC_PREFIX_RE = re.compile(
+    r"^(?:第[" + _TOC_CN_NUM + r"0-9０-９]+(?:部分|章|節|节|篇|部|卷|回|讲|講|课|課|单元|單元)"
+    r"|(?:chapter|chap|ch|part|section|lesson|unit|lecture|book))", re.I)
+_TOC_FOOT_RE = re.compile(r"[\[［【（(]\s*[0-9０-９]+\s*[\]］】）)]")
+
+
+def _toc_norm(s):
+    """比较用：小写、去脚注号 [12]、只留字母数字和汉字"""
+    s = _TOC_FOOT_RE.sub("", (s or "").lower())
+    return re.sub(r"[^0-9a-z\u00c0-\u024f\u4e00-\u9fff]+", "", s)
+
+
+def _toc_strip_numwords(rest):
+    """'twentyoneandmore' → 'andmore'；不是英文数字词开头返回 None"""
+    i, got = 0, False
+    for word, val in list(_TOC_TEENS.items()) + list(_TOC_TENS.items()) + list(_TOC_UNITS.items()):
+        if rest.startswith(word):
+            i, got = len(word), True
+            if val >= 20:
+                for u2 in _TOC_UNITS:
+                    if rest.startswith(u2, i):
+                        i += len(u2)
+                        break
+            break
+    return rest[i:] if got else None
+
+
+def _toc_core(s):
+    """去掉「第X章 / Chapter N / Part N」编号前缀后的比较串（判断章节名装饰用）"""
+    raw = _TOC_FOOT_RE.sub("", (s or "").lower())
+    c = re.sub(r"[^0-9a-z\u00c0-\u024f\u4e00-\u9fff]+", "", raw)
+    m = _TOC_PREFIX_RE.match(c)
+    if m:
+        rest = c[m.end():]
+        if m.group(0).startswith("第"):
+            c = rest
+        else:
+            mm = re.match(r"^([a-z]+|[0-9０-９]+)", rest)
+            stripped = None
+            if mm:
+                if re.fullmatch(r"[0-9０-９]+", mm.group(1)) or mm.group(1) in _TOC_ROMAN or mm.group(1) in _TOC_NUM_WORDS:
+                    stripped = rest[mm.end():]
+                else:
+                    sw = _toc_strip_numwords(rest)
+                    if sw is not None:
+                        stripped = sw
+            if stripped is not None:
+                c = stripped
+    c2 = re.sub(r"^[0-9０-９]{1,3}(?=[^0-9０-９])", "", c)
+    if c2 and len(c2) >= 2:
+        c = c2
+    return c
+
+
+def _toc_is_bare_num(s):
+    """标题只有序号（一 / 二 / 3 / IV）→ 不当小节标题"""
+    raw = re.sub(r"\s+", "", (s or "")).strip("（）()[]【】.、")
+    if not raw:
+        return True
+    if re.fullmatch(r"[0-9０-９]{1,3}", raw):
+        return True
+    if re.fullmatch(r"[" + _TOC_CN_NUM + r"]{1,2}", raw):
+        return True
+    return raw.lower() in _TOC_ROMAN
+
+
+def _toc_is_furniture(s):
+    if _toc_norm(s) in _TOC_FURNITURE:
+        return True
+    toks = re.findall(r"[a-z]+|[\u4e00-\u9fff]+", (s or "").lower())
+    return bool(toks) and all(t in _TOC_FURN_TOKENS for t in toks)
+
+
+def _merge_toc_headings(heads, book_title, raw_by_doc, cache):
+    """把正文 h1~h4 标题并进书自带目录（nav/ncx），得到最小章节表。
+
+    目录条目原样保留（章节准确）；只把「目录项覆盖范围内」的正文标题补成其子节点：
+      - 按正文标题级别 h1→h4 逐级挂到父节点下面（缺级自动补）；
+      - 与所在/紧邻目录项（含祖先）同名的标题是章节名装饰（如「— CHAPTER ONE —」+「The Boy Who Lived」），跳过；
+      - 跳过 h5/h6（图表题注）、目录/版权/扉页等家具页、纯序号标题（一 / 1）；
+      - 目录项本身是家具页时，它范围内不加标题。
+    返回 [(doc, pos, level, title)]；目录项顺序不变，新增标题紧跟其父目录项。
+    """
+    if not heads:
+        return heads
+    hs_by_doc = {}
+    for di, raw in raw_by_doc.items():
+        hs_by_doc[di] = _headings_from_text(raw, cache.get(di) or html_text(raw))
+
+    tkeys = sorted((h[0], h[1], i) for i, h in enumerate(heads))
+    btok = set(re.findall(r"[a-z]{2,}", (book_title or "").lower()))
+    stack, anc = [], []
+    for i, h in enumerate(heads):
+        lv = h[2]
+        while stack and heads[stack[-1]][2] >= lv:
+            stack.pop()
+        anc.append(list(stack))
+        stack.append(i)
+    tcore = [_toc_core(h[3]) for h in heads]
+    tkey = [_toc_norm(h[3]) for h in heads]
+
+    attached = defaultdict(list)
+    for di in sorted(hs_by_doc):
+        last_norm = None
+        for h in hs_by_doc[di]:
+            if h["level"] >= 5:
+                continue
+            txt = h["text"]
+            k = _toc_norm(txt)
+            if not k:
+                continue
+            jr = bisect.bisect_right(tkeys, (di, h["pos"], 10 ** 9))
+            j = jr - 1
+            if j < 0:
+                continue
+            ti = tkeys[j][2]
+            if _toc_is_furniture(heads[ti][3]):
+                continue
+            cands = [ti] + anc[ti]
+            if jr < len(tkeys):
+                tn = tkeys[jr][2]
+                cands += [tn] + anc[tn]
+            if k in _TOC_FURNITURE or _toc_is_furniture(txt):
+                continue
+            if _TOC_CAP_RE.match(txt) or _toc_is_bare_num(txt):
+                continue
+            hc = _toc_core(txt)
+            if not hc:
+                continue
+            dup = False
+            for ci in cands:
+                cc = tcore[ci]
+                if not cc:
+                    continue
+                if k == tkey[ci] or hc == cc or (len(hc) >= 3 and hc in cc) or (len(cc) >= 3 and cc in hc):
+                    dup = True
+                    break
+            if dup:
+                continue
+            toks = re.findall(r"[a-z]{2,}", txt.lower())
+            if btok and toks and len(toks) <= 3 and all(t in btok for t in toks):
+                continue
+            if k == last_norm:
+                continue
+            last_norm = k
+            attached[ti].append((di, h["pos"], h["level"], txt))
+
+    out = []
+    for i, h in enumerate(heads):
+        out.append(h)
+        lst = attached.get(i)
+        if not lst:
+            continue
+        lst.sort(key=lambda x: (x[0], x[1]))
+        st = []
+        for (di, pos, r, title) in lst:
+            while st and st[-1][0] >= r:
+                st.pop()
+            lv = (st[-1][1] if st else h[2]) + 1
+            st.append((r, lv))
+            out.append((di, pos, lv, title))
+    return out
+
+
 _PDF_WARNED = set()
 
 
@@ -1092,13 +1293,18 @@ def load_epub_toc(path):
                 if heads:
                     kind = "ncx"
         if heads:
+            raws = {}
             for di, href in enumerate(order):
                 if href not in names:
                     continue
                 try:
-                    cache[di] = html_text(z.read(href).decode("utf-8", "ignore"))
+                    raw = z.read(href).decode("utf-8", "ignore")
                 except Exception:
-                    pass
+                    continue
+                raws[di] = raw
+                cache[di] = html_text(raw)
+            if kind in ("nav", "ncx"):
+                heads = _merge_toc_headings(heads, pkg["title"], raws, cache)
         else:
             # 3) 兜底：正文标题
             prev_doc = None
@@ -1126,9 +1332,9 @@ def load_epub_toc(path):
         z.close()
 
 
-def load_toc(book_dir, key):
+def load_toc(book_dir, key, hint=""):
     """返回 {'order','heads','cache','title'}；拿不到就 None"""
-    path = find_book_file(book_dir, key)
+    path = find_book_file(book_dir, key, hint)
     if not path:
         return None
     low = path.lower()
@@ -1662,7 +1868,7 @@ def fallback_nodes(books, bk):
 def prepare_book(books, names, bk, cfg):
     """返回 (roots, flat, mode)；mode: toc / fallback"""
     if cfg.get("use_toc", True):
-        toc = load_toc(cfg.get("book_dir"), bk)
+        toc = load_toc(cfg.get("book_dir"), bk, cfg.get("book_file") or "")
         if toc:
             roots, flat = build_nodes(toc)
             recs = [r for g in books[bk].values() for r in g["recs"]]
