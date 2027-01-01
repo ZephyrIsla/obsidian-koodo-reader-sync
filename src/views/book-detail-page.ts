@@ -52,6 +52,8 @@ export class BookDetailPage {
   private savedFlash = '';
   /** 按书：强制覆盖已手改内容（state.books[key].forceOverwrite） */
   private forceOverwrite = false;
+  /** 按书：单独指定的输出文件夹（state.books[key].targetFolder；空 = 跟随全局映射） */
+  private targetFolder = '';
 
   constructor(opts: BookDetailOptions) {
     this.plugin = opts.plugin;
@@ -90,6 +92,11 @@ export class BookDetailPage {
     this.busy = this.plugin.isBusy();
     this.savedFlash = '';
     this.forceOverwrite = this.plugin.bookForceOverwrite(book.key);
+    this.targetFolder = this.plugin.bookTargetFolder(book.key);
+    // 按书架映射需要 Koodo 书架信息（通常书架页已拉过缓存；没有就补拉一次再刷新侧栏）
+    void this.plugin.ensureShelfInfo().then(() => {
+      if (this.mounted && this.bookKey === book.key && this.toc) this.renderSidebar();
+    });
     void this.load();
   }
 
@@ -372,6 +379,45 @@ export class BookDetailPage {
     });
     forceBtn.addEventListener('click', () => this.toggleForceOverwrite());
 
+    // 保存位置：每本书可单独指定输出文件夹（留空 = 跟随全局映射；优先级高于全局设置）
+    const resolvedTarget = this.plugin.resolveTargetForBook(this.bookKey, this.bookName);
+    const savedTarget = String(this.plugin.bookSavedTarget(this.bookKey) || '')
+      .replace(/\\/g, '/')
+      .replace(/^\/+|\/+$/g, '');
+    const folderRow = panel.createDiv({ cls: 'koodo-detail-folder-row' });
+    folderRow.createSpan({ cls: 'koodo-detail-folder-label', text: this.t('detail.folderLabel') });
+    const folderInput = folderRow.createEl('input', {
+      cls: 'koodo-detail-folder-input',
+      attr: {
+        type: 'text',
+        placeholder: resolvedTarget || this.t('detail.folderPlaceholder'),
+        title: this.t('detail.folderTip'),
+      },
+    }) as HTMLInputElement;
+    folderInput.value = this.targetFolder;
+    folderInput.addEventListener('change', () => {
+      const val = this.plugin.setBookTargetFolder(this.bookKey, folderInput.value);
+      this.targetFolder = val;
+      folderInput.value = val;
+      this.preview = null;
+      this.savedFlash = this.t('detail.folderSaved', { path: val || resolvedTarget });
+      this.renderSidebar();
+    });
+    panel.createDiv({
+      cls: 'koodo-detail-folder-hint',
+      text: this.targetFolder
+        ? this.t('detail.folderCustomHint', { path: resolvedTarget })
+        : this.t('detail.folderDefaultHint', { path: resolvedTarget }),
+    });
+    if (savedTarget && resolvedTarget && savedTarget !== resolvedTarget) {
+      const moveBtn = panel.createEl('button', {
+        cls: 'koodo-btn koodo-detail-move-btn',
+        text: this.t('detail.moveButton'),
+        attr: { type: 'button', title: this.t('detail.moveTip') },
+      });
+      moveBtn.addEventListener('click', () => void this.doMoveFiles());
+    }
+
     // 选择标签预设：默认跟随全局默认预设；每本书可单独指定（存 state.books[key].tagPreset，空=跟随全局）
     const presetRow = panel.createDiv({ cls: 'koodo-detail-preset-row' });
     presetRow.createSpan({ cls: 'koodo-detail-preset-label', text: this.t('detail.presetLabel') });
@@ -622,6 +668,28 @@ export class BookDetailPage {
     if (kids) kids.toggleClass('is-collapsed', collapsed);
     const chev = el.querySelector('.koodo-toc-chevron');
     if (chev) chev.setText(collapsed ? '▸' : '▾');
+  }
+
+  /** 把这本书已生成的文件搬到当前解析出的目标文件夹（改映射后旧文件手动迁移） */
+  private async doMoveFiles(): Promise<void> {
+    if (this.busy || this.plugin.isBusy()) return;
+    this.busy = true;
+    this.renderSidebar();
+    try {
+      const r = await this.plugin.moveBookToResolvedTarget(this.bookKey, this.bookName);
+      this.preview = null;
+      this.savedFlash = r.errors.length
+        ? this.t('detail.moveFailed', { moved: r.moved, skipped: r.skipped, failed: r.failed, error: r.errors[0] })
+        : this.t('detail.moveDone', { moved: r.moved, skipped: r.skipped });
+    } catch (e) {
+      this.savedFlash = this.plugin.describeError(e);
+    } finally {
+      this.busy = false;
+      if (this.mounted) {
+        this.renderSidebar();
+        this.opts.onChanged();
+      }
+    }
   }
 
   /** 按书切换「强制覆盖已手改内容」：写入 state.books[key].forceOverwrite，预览与同步都会生效 */

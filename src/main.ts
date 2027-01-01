@@ -4,12 +4,22 @@ import * as os from 'os';
 import * as path from 'path';
 import { BridgeError, KoodoBridge } from './bridge';
 import { resolveLocale, translate, type Locale, type MessageKey } from './i18n';
-import { KoodoSyncSettings, normalizeSettings, safeName } from './settings-data';
+import { KoodoSyncSettings, normalizeSettings } from './settings-data';
 import { KoodoSyncSettingTab } from './settings-tab';
 import { ensureTemplate } from './template';
 import { formatLocalTime, normalizeCatalog, parseUpTarget, type ShelfCatalog } from './shelf/data';
 import { normalizeNotesResponse, type NotesData } from './notes/data';
-import { buildJob, collectErrors, normalizePlan, type BookPlan, type JobReport, type SyncBookRef, type TocResponse } from './sync';
+import {
+  buildJob,
+  collectErrors,
+  normalizePlan,
+  normalizeRelFolder,
+  resolveBookTargetRel,
+  type BookPlan,
+  type JobReport,
+  type SyncBookRef,
+  type TocResponse,
+} from './sync';
 import { ShelfView, VIEW_TYPE_SHELF } from './views/shelf-view';
 import { applyTagCss, removeTagCss } from './tag-css';
 
@@ -47,6 +57,13 @@ export interface LocateResult {
   copyText: string;
 }
 
+export interface MoveBooksResult {
+  moved: number;
+  skipped: number;
+  failed: number;
+  errors: string[];
+}
+
 export interface DetailInfo {
   /** 笔记里 up 写的链接目标（原样） */
   link: string;
@@ -73,6 +90,8 @@ export default class KoodoSyncPlugin extends Plugin {
   private autoTimer: any = null;
   private autoTimerSpec = '';
   private autoSignature = '';
+  /** Koodo 书架信息缓存（书架顺序 + 每本书所属书架）；每次 fetchCatalog 更新，按书架映射/移动时用 */
+  private shelfInfoCache: { order: string[]; byBook: Record<string, string[]> } | null = null;
 
   async onload(): Promise<void> {
     await this.loadSettings();
@@ -325,7 +344,24 @@ export default class KoodoSyncPlugin extends Plugin {
   /** 书架数据：带 state 路径，顺带算出每本书的 手改 / 缺失 / 锁定 文件数 */
   async fetchCatalog(): Promise<ShelfCatalog> {
     const raw = await this.bridge.call<any>(['--catalog', '--state', this.statePath()], { timeoutMs: 120000 });
-    return normalizeCatalog(raw);
+    const cat = normalizeCatalog(raw);
+    const byBook: Record<string, string[]> = {};
+    for (const b of cat.books || []) byBook[b.key] = Array.isArray(b.shelves) ? b.shelves : [];
+    this.shelfInfoCache = {
+      order: (cat.shelfOrder || []).map((x) => String(x.name || '')).filter(Boolean),
+      byBook,
+    };
+    return cat;
+  }
+
+  /** 确保有书架信息（按书架映射 / 取默认目标路径用；没缓存时拉一次 catalog） */
+  async ensureShelfInfo(): Promise<void> {
+    if (this.shelfInfoCache) return;
+    try {
+      await this.fetchCatalog();
+    } catch (e) {
+      // 取不到书架信息时退回平铺规则
+    }
   }
 
   /** 高亮 / 笔记面板的数据：一次拿全量 notes.db 标注（7487 条量级，约 1–2 秒） */
@@ -413,6 +449,31 @@ export default class KoodoSyncPlugin extends Plugin {
     }
   }
 
+  /** 预设重命名后，把各书单独指定的旧预设名同步改成新名字（state.books[key].tagPreset） */
+  renameBookTagPreset(oldName: string, newName: string): void {
+    const from = String(oldName || '').trim();
+    const to = String(newName || '').trim();
+    if (!from || !to || from === to) return;
+    try {
+      const st: any = this.readState();
+      let changed = false;
+      for (const b of Object.values(st.books || {}) as any[]) {
+        if (b && typeof b === 'object' && b.tagPreset === from) {
+          b.tagPreset = to;
+          changed = true;
+        }
+      }
+      if (!changed) return;
+      const p = this.statePath();
+      fs.mkdirSync(path.dirname(p), { recursive: true });
+      const tmp = p + '.tmp';
+      fs.writeFileSync(tmp, JSON.stringify(st, null, 1), 'utf8');
+      fs.renameSync(tmp, p);
+    } catch (e) {
+      console.error('[koodo-sync] rename book tag preset failed:', e);
+    }
+  }
+
   /** 每本书的标签预设（state.books[key].tagPreset；空串 = 跟随全局默认） */
   bookTagPreset(key: string): string {
     try {
@@ -442,13 +503,80 @@ export default class KoodoSyncPlugin extends Plugin {
     return val;
   }
 
-  /** 调桥接 --job，把给定书按当前设置（默认颗粒度、outDir）同步进库 */
+  // ------------------------------------------------------------ 内容目录映射 / 每本书指定文件夹
+
+  /** 写 state.books[key] 的若干字段（read-modify-write，原子替换） */
+  private patchBookState(key: string, patch: Record<string, any>): void {
+    const st: any = this.readState();
+    if (!st.books || typeof st.books !== 'object') st.books = {};
+    const prev = st.books[key] && typeof st.books[key] === 'object' ? st.books[key] : {};
+    st.books[key] = { ...prev, ...patch };
+    const p = this.statePath();
+    try {
+      fs.mkdirSync(path.dirname(p), { recursive: true });
+      const tmp = p + '.tmp';
+      fs.writeFileSync(tmp, JSON.stringify(st, null, 1), 'utf8');
+      fs.renameSync(tmp, p);
+    } catch (e) {
+      console.error('[koodo-sync] save book state failed:', e);
+    }
+  }
+
+  /** 每本书指定的输出文件夹（state.books[key].targetFolder；空串 = 跟随默认） */
+  bookTargetFolder(key: string): string {
+    try {
+      const st: any = this.readState();
+      return String(st?.books?.[key]?.targetFolder || '');
+    } catch (e) {
+      return '';
+    }
+  }
+
+  /** 每本书上一次同步落盘的目录（state.books[key].target；空 = 还没同步过） */
+  bookSavedTarget(key: string): string {
+    try {
+      const st: any = this.readState();
+      return String(st?.books?.[key]?.target || '');
+    } catch (e) {
+      return '';
+    }
+  }
+
+  /** 设置每本书指定的输出文件夹（空串 = 跟随默认）；返回规范化后的值 */
+  setBookTargetFolder(key: string, folder: string): string {
+    const val = normalizeRelFolder(folder || '');
+    this.patchBookState(key, { targetFolder: val });
+    return val;
+  }
+
+  /** 这本书现在应当输出到哪个文件夹（每本书指定 > 全局映射 > 平铺兜底） */
+  resolveTargetForBook(key: string, name: string): string {
+    const st: any = this.readState();
+    const folder = st?.books?.[key] || {};
+    return resolveBookTargetRel({
+      outDir: this.settings.outDir,
+      bookName: name,
+      folderMode: this.settings.folderMode,
+      shelves: this.shelfInfoCache?.byBook?.[key] || [],
+      shelfOrder: this.shelfInfoCache?.order || [],
+      targetFolder: String(folder.targetFolder || ''),
+    });
+  }
+
+  /** 调桥接 --job，把给定书按当前设置（默认颗粒度、映射解析出的目标文件夹）同步进库 */
   async runSync(books: SyncBookRef[], opts: { overwriteEdited?: boolean; force?: boolean; dry?: boolean } = {}): Promise<JobReport> {
+    if (this.settings.folderMode === 'shelf' && !this.shelfInfoCache) await this.ensureShelfInfo();
+    const resolved: SyncBookRef[] = books.map((b) => ({
+      ...b,
+      target: b.target || this.resolveTargetForBook(b.key, b.name),
+    }));
     const job = buildJob({
       vault: this.vaultPath,
       statePath: this.statePath(),
       outDir: this.settings.outDir,
-      books,
+      folderMode: this.settings.folderMode,
+      shelfOrder: this.shelfInfoCache?.order || [],
+      books: resolved,
       ...opts,
     });
     const jobPath = path.join(os.tmpdir(), `koodo-job-${process.pid}-${Date.now()}.json`);
@@ -753,18 +881,182 @@ export default class KoodoSyncPlugin extends Plugin {
       const file = this.app.workspace.getActiveFile();
       if (!file) return { directMessage: this.t('sync.noneCurrent') };
       const norm = (p: string) => p.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
-      const outDir = norm(this.settings.outDir);
       const filePath = norm(file.path);
-      const rest = outDir ? filePath.slice(outDir.length + 1) : filePath;
-      if (outDir && (filePath.length <= outDir.length || !filePath.toLowerCase().startsWith(outDir.toLowerCase() + '/'))) {
+      if (!filePath) return { directMessage: this.t('sync.noneCurrent') };
+      const cat = await this.fetchCatalog();
+      // 按每本书「当前落盘目标」和「现在映射出的目标」做前缀匹配，取最长的那个（兼容平铺 / 按书架 / 每本指定 / 改映射后未搬）
+      let best: { key: string; name: string; len: number } | null = null;
+      for (const b of cat.books) {
+        const cands = new Set<string>();
+        const saved = norm(this.bookSavedTarget(b.key));
+        if (saved) cands.add(saved.toLowerCase());
+        const now = norm(this.resolveTargetForBook(b.key, b.name));
+        if (now) cands.add(now.toLowerCase());
+        for (const t of cands) {
+          if (t && filePath.toLowerCase().startsWith(t + '/') && (!best || t.length > best.len)) {
+            best = { key: b.key, name: b.name, len: t.length };
+          }
+        }
+      }
+      if (!best) {
+        const root = norm(this.settings.outDir).toLowerCase();
+        if (root && filePath.toLowerCase().startsWith(root + '/')) {
+          return { directMessage: this.t('sync.bookNotFound') };
+        }
         return { directMessage: this.t('sync.noneCurrent') };
       }
-      const folder = rest.split('/')[0] || '';
-      const cat = await this.fetchCatalog();
-      const book = cat.books.find((b) => safeName(b.name).toLowerCase() === folder.toLowerCase());
-      if (!book) return { directMessage: this.t('sync.bookNotFound') };
-      return { books: [{ key: book.key, name: book.name }], prefixName: book.name };
+      return { books: [{ key: best.key, name: best.name }], prefixName: best.name };
     });
+  }
+
+  // ------------------------------------------------------------ 移动已有笔记到新目录
+
+  /** 移动单个文件（优先 Obsidian fileManager，自动更新库内链接；失败退回文件系统 rename） */
+  private async moveVaultFile(srcRel: string, dstRel: string): Promise<void> {
+    const srcAbs = this.vaultAbs(srcRel);
+    const dstAbs = this.vaultAbs(dstRel);
+    const vault: any = this.app.vault;
+    const fm: any = (this.app as any).fileManager;
+    try {
+      const af = vault && typeof vault.getAbstractFileByPath === 'function' ? vault.getAbstractFileByPath(srcRel) : null;
+      if (af && fm && typeof fm.renameFile === 'function') {
+        // 逐级建目标文件夹（Obsidian createFolder 不递归）
+        const parts = dstRel.split('/');
+        parts.pop();
+        let acc = '';
+        for (const seg of parts) {
+          acc = acc ? `${acc}/${seg}` : seg;
+          if (typeof vault.getAbstractFileByPath === 'function' && !vault.getAbstractFileByPath(acc)) {
+            try {
+              if (typeof vault.createFolder === 'function') await vault.createFolder(acc);
+            } catch (e) {
+              // 可能已被并发创建
+            }
+          }
+        }
+        await fm.renameFile(af, dstRel);
+        if (fs.existsSync(dstAbs)) return;
+      }
+    } catch (e) {
+      console.error('[koodo-sync] vault rename failed, fallback to fs:', e);
+    }
+    if (fs.existsSync(srcAbs)) {
+      fs.mkdirSync(path.dirname(dstAbs), { recursive: true });
+      try {
+        fs.renameSync(srcAbs, dstAbs);
+      } catch (e) {
+        fs.copyFileSync(srcAbs, dstAbs);
+        fs.unlinkSync(srcAbs);
+      }
+    }
+  }
+
+  /**
+   * 把一本书已生成的文件整体搬到新目录（内容不动；含手改/锁定文件）。
+   * 先全部预检：目标已有同名文件 → 整个不搬并报冲突；搬运中途失败则回滚已搬文件。
+   * 全部成功后只更新 state.books[key].target（files / key_file 文件名不变）。
+   */
+  private async moveBookFilesTo(key: string, newTarget: string): Promise<MoveBooksResult> {
+    const res: MoveBooksResult = { moved: 0, skipped: 0, failed: 0, errors: [] };
+    const st: any = this.readState();
+    const b = st?.books?.[key];
+    const files = b && b.files && typeof b.files === 'object' ? Object.keys(b.files) : [];
+    if (!files.length) return res;
+    const oldTarget = normalizeRelFolder(String(b.target || ''));
+    const dstTarget = normalizeRelFolder(newTarget);
+    if (!dstTarget || !oldTarget || oldTarget === dstTarget) return res;
+
+    const todo: Array<{ fn: string; srcRel: string; dstRel: string }> = [];
+    for (const fn of files) {
+      const srcRel = `${oldTarget}/${fn}`;
+      const dstRel = `${dstTarget}/${fn}`;
+      if (!this.fileExists(srcRel)) {
+        res.skipped++;
+        continue;
+      }
+      if (this.fileExists(dstRel)) {
+        res.failed++;
+        res.errors.push(this.t('move.conflict', { file: dstRel }));
+        continue;
+      }
+      todo.push({ fn, srcRel, dstRel });
+    }
+    if (res.failed > 0) return res; // 有冲突：一个都不搬，避免半迁移
+
+    const done: Array<{ fn: string; srcRel: string; dstRel: string }> = [];
+    for (const item of todo) {
+      try {
+        await this.moveVaultFile(item.srcRel, item.dstRel);
+        done.push(item);
+      } catch (e) {
+        res.errors.push(`${item.fn}: ${this.errorText(e)}`);
+        break;
+      }
+    }
+    if (done.length < todo.length) {
+      // 中途失败：回滚已经搬过去的
+      for (const item of done.reverse()) {
+        try {
+          await this.moveVaultFile(item.dstRel, item.srcRel);
+        } catch (e) {
+          res.errors.push(`${item.fn}: rollback ${this.errorText(e)}`);
+        }
+      }
+      res.failed += todo.length - done.length + 1;
+      return res;
+    }
+    res.moved = done.length;
+    this.patchBookState(key, { target: dstTarget });
+    // 旧目录空了就顺手删掉（只删旧目标这一层，不动更上层）
+    try {
+      const oldAbs = this.vaultAbs(oldTarget);
+      if (fs.existsSync(oldAbs) && fs.statSync(oldAbs).isDirectory() && fs.readdirSync(oldAbs).length === 0) {
+        fs.rmdirSync(oldAbs);
+      }
+    } catch (e) {
+      // 旧目录非空或删不掉：忽略
+    }
+    return res;
+  }
+
+  /** 把单本书已生成文件搬到它现在解析出的目标文件夹（详情页「移动已有笔记」用） */
+  async moveBookToResolvedTarget(key: string, name: string, target?: string): Promise<MoveBooksResult> {
+    if (this.isBusy()) return { moved: 0, skipped: 0, failed: 0, errors: [this.t('shelf.busy')] };
+    if (this.settings.folderMode === 'shelf' && !this.shelfInfoCache) await this.ensureShelfInfo();
+    const dst = target !== undefined ? normalizeRelFolder(target) : this.resolveTargetForBook(key, name);
+    const r = await this.moveBookFilesTo(key, dst);
+    if (r.moved > 0) this.emitShelfChange('end');
+    return r;
+  }
+
+  /** 设置页批量：把所有已导入且落盘目录 ≠ 当前映射目标的书搬到新位置 */
+  async moveImportedBooks(): Promise<MoveBooksResult> {
+    const total: MoveBooksResult = { moved: 0, skipped: 0, failed: 0, errors: [] };
+    await this.ensureShelfInfo();
+    let cat: ShelfCatalog;
+    try {
+      cat = await this.fetchCatalog();
+    } catch (e) {
+      total.failed++;
+      total.errors.push(this.errorText(e));
+      return total;
+    }
+    const st: any = this.readState();
+    const booksState = st?.books && typeof st.books === 'object' ? st.books : {};
+    for (const b of cat.books || []) {
+      const sb = booksState[b.key];
+      if (!sb || !sb.files || !Object.keys(sb.files).length) continue;
+      const oldTarget = normalizeRelFolder(String(sb.target || ''));
+      const newTarget = this.resolveTargetForBook(b.key, b.name);
+      if (!newTarget || newTarget === oldTarget) continue;
+      const r = await this.moveBookFilesTo(b.key, newTarget);
+      total.moved += r.moved;
+      total.skipped += r.skipped;
+      total.failed += r.failed;
+      for (const e of r.errors) total.errors.push(`${b.name}: ${e}`);
+    }
+    if (total.moved > 0) this.emitShelfChange('end');
+    return total;
   }
 
   // ------------------------------------------------------------ 详情页 / 索引页

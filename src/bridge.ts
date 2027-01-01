@@ -240,6 +240,7 @@ export class KoodoBridge {
       create_empty_leaf: s.createEmptyLeaf,
       block_ids: s.blockIds,
       note_blank_line: s.noteBlankLine,
+      show_item_date: s.showItemDate,
       append_to_edited: s.appendToEdited,
       filename_numbering: s.filenameNumbering,
       trash_mode: s.trashMode,

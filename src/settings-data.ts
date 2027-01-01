@@ -25,6 +25,8 @@ export type ShelfSortOrder = 'asc' | 'desc';
 export type LinkAliasMode = 'none' | 'file-heading' | 'book-file-heading' | 'heading';
 /** 颗粒度变更 / 删章后的废弃文件去向：系统回收站（默认）/ 库内 .trash/koodo-sync */
 export type TrashMode = 'recycle' | 'vault';
+/** 内容目录映射：flat 平铺（输出目录/书名）/ shelf 按 Koodo 书架（输出目录/书架/书名）/ manual 不设默认（看每本书指定，留空按平铺） */
+export type FolderMode = 'flat' | 'shelf' | 'manual';
 
 export interface KoodoSyncSettings {
   language: LanguageSetting;
@@ -44,6 +46,8 @@ export interface KoodoSyncSettings {
   blockIds: boolean;
   /** 引文和笔记之间空一行（默认关：紧挨着同一段落，块 ID 在笔记末尾；开：分两段，块 ID 在引文末尾） */
   noteBlankLine: boolean;
+  /** 每条高亮 / 批注上方加一行灰色小字时间（用 key 毫秒时间戳 → YYYY/MM/DD HH:mm:ss）；默认关 */
+  showItemDate: boolean;
   /** 手改过的文件：Koodo 有新内容时只追加新增条目、不覆盖已有文字（默认开） */
   appendToEdited: boolean;
   /** 复制块链接的别名模式；默认 'book-file-heading'（书名-文件名-最近的父标题） */
@@ -52,6 +56,8 @@ export interface KoodoSyncSettings {
   filenameNumbering: boolean;
   /** 颗粒度变更后的废弃文件去向；默认 'recycle'（系统回收站） */
   trashMode: TrashMode;
+  /** 内容目录映射；默认 'flat'：<输出目录>/<书名>/ */
+  folderMode: FolderMode;
   tagPreset: string;
   tagPresets: TagPresets;
   /** 哪种 Koodo 样式映射为字体颜色（语义标签 + 文字色 + 卡片色）；'off' = 关闭 */
@@ -83,10 +89,12 @@ export const DEFAULT_SETTINGS: KoodoSyncSettings = {
   createEmptyLeaf: false,
   blockIds: true,
   noteBlankLine: false,
+  showItemDate: false,
   appendToEdited: true,
   linkAliasMode: 'book-file-heading',
   filenameNumbering: true,
   trashMode: 'recycle',
+  folderMode: 'flat',
   tagPreset: 'semantic',
   tagPresets: DEFAULT_TAG_PRESETS,
   colorStyle: 'background',
@@ -133,6 +141,7 @@ export function normalizeSettings(raw: any): KoodoSyncSettings {
     createEmptyLeaf: r.createEmptyLeaf !== undefined ? !!r.createEmptyLeaf : !!r.createEmpty,
     blockIds: r.blockIds === undefined ? true : !!r.blockIds,
     noteBlankLine: !!r.noteBlankLine,
+    showItemDate: !!r.showItemDate,
     appendToEdited: r.appendToEdited === undefined ? true : !!r.appendToEdited,
     linkAliasMode:
       r.linkAliasMode === 'none' || r.linkAliasMode === 'file-heading' || r.linkAliasMode === 'heading'
@@ -140,6 +149,7 @@ export function normalizeSettings(raw: any): KoodoSyncSettings {
         : 'book-file-heading',
     filenameNumbering: r.filenameNumbering === undefined ? true : !!r.filenameNumbering,
     trashMode: r.trashMode === 'vault' ? 'vault' : 'recycle',
+    folderMode: r.folderMode === 'shelf' || r.folderMode === 'manual' ? r.folderMode : 'flat',
     tagPreset: preset,
     tagPresets: presets,
     colorStyle:

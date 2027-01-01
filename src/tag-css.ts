@@ -6,11 +6,20 @@ import { ALL_SLOTS, hexToRgb, mixHex, type TagPresets } from './tag-presets';
  * 现在改由插件自己生成并注入 <style id="koodo-sync-tags">，跟随插件加载，字体颜色立即生效、不用额外片段。
  */
 
+/**
+ * [浅色文字色, 胶囊底, 胶囊字, 深色文字色]
+ * 前 4 项是旧版 CSS 片段的原始映射（依 Koodo 背景色索引）；
+ * 后 4 项是新默认字体颜色本身（背景槽默认值已改为旧 CSS 的深色字）→ 同样的浅/深/胶囊配色。
+ */
 const CSS_SWATCH: Record<string, [string, string, string, string]> = {
   '#FEF3CD': ['#8C7421', '#F3E2AC', '#6B5714', '#D8BE63'],
   '#CDE9FA': ['#21648C', '#C4DFF2', '#164A6B', '#77AEDA'],
   '#CEFACD': ['#396A26', '#C9E8B8', '#2A4F1A', '#7FB86A'],
   '#F3C9C9': ['#8C2121', '#EFC0C0', '#6B1414', '#D98A8A'],
+  '#8C7421': ['#8C7421', '#F3E2AC', '#6B5714', '#D8BE63'],
+  '#21648C': ['#21648C', '#C4DFF2', '#164A6B', '#77AEDA'],
+  '#396A26': ['#396A26', '#C9E8B8', '#2A4F1A', '#7FB86A'],
+  '#8C2121': ['#8C2121', '#EFC0C0', '#6B1414', '#D98A8A'],
 };
 
 function relLum(hex: string): number {
@@ -106,6 +115,9 @@ export function buildTagCss(presets: TagPresets): string {
     lines.push(`${ch.map((x) => '.theme-dark ' + x).join(',\n')} { opacity: .85; }`);
     lines.push('');
   }
+  // 每条高亮/批注上方的灰色小字时间（设置 showItemDate 开启时生成进笔记）
+  lines.push('/* 条目时间灰色小字 */');
+  lines.push('.koodo-item-date { color: var(--text-faint); font-size: 0.84em; line-height: 1.4; margin-bottom: 0.05em; }');
   return lines.join('\n');
 }
 

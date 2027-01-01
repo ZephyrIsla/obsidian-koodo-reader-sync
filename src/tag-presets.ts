@@ -32,34 +32,46 @@ export const BG_SLOTS: TagSlotKey[] = ['bgRed', 'bgYellow', 'bgGreen', 'bgBlue']
 export const LINE_SLOTS: TagSlotKey[] = ['lineRed', 'lineOrange', 'lineGreen', 'lineBlue'];
 export const ALL_SLOTS: TagSlotKey[] = [...BG_SLOTS, ...LINE_SLOTS];
 
-/** 色槽默认字体颜色：背景系沿用之前的淡色（CSS 会按它派生可读文字色）；线条系用同色系柔和版保证可读 */
+/**
+ * 背景高亮（Koodo 淡色系）默认字体颜色：沿用旧 CSS 片段（koodo-高亮.css / CSS_SWATCH）的「背景色 → 整行深色文字」映射，
+ * 保证在浅色底上可读：#F3C9C9→#8C2121、#FEF3CD→#8C7421、#CEFACD→#396A26、#CDE9FA→#21648C。
+ * 线条体系（下划线/波浪线共用鲜艳色系）默认取同色系柔和深色版。
+ */
 export const DEFAULT_SLOT_COLORS: Record<TagSlotKey, string> = {
-  bgRed: '#F3C9C9',
-  bgYellow: '#FEF3CD',
-  bgGreen: '#CEFACD',
-  bgBlue: '#CDE9FA',
+  bgRed: '#8C2121',
+  bgYellow: '#8C7421',
+  bgGreen: '#396A26',
+  bgBlue: '#21648C',
   lineRed: '#C0392B',
   lineOrange: '#B9770E',
   lineGreen: '#1E8449',
   lineBlue: '#2471A3',
 };
 
+/** 0.8.0 误把背景淡色本身当成默认字体颜色；读到这些旧默认值时自动迁回新的深色默认 */
+const LEGACY_BG_DEFAULT_COLORS: Partial<Record<TagSlotKey, string>> = {
+  bgRed: '#F3C9C9',
+  bgYellow: '#FEF3CD',
+  bgGreen: '#CEFACD',
+  bgBlue: '#CDE9FA',
+};
+
 export const DEFAULT_TAG_PRESETS: TagPresets = {
   semantic: {
-    bgRed: { color: '#F3C9C9', label: 'Claim' },
-    bgYellow: { color: '#FEF3CD', label: 'Reasoning' },
-    bgGreen: { color: '#CEFACD', label: 'Example' },
-    bgBlue: { color: '#CDE9FA', label: 'Concept' },
+    bgRed: { color: '#8C2121', label: 'Claim' },
+    bgYellow: { color: '#8C7421', label: 'Reasoning' },
+    bgGreen: { color: '#396A26', label: 'Example' },
+    bgBlue: { color: '#21648C', label: 'Concept' },
     lineRed: { color: '#C0392B', label: 'Claim' },
     lineOrange: { color: '#B9770E', label: 'Reasoning' },
     lineGreen: { color: '#1E8449', label: 'Example' },
     lineBlue: { color: '#2471A3', label: 'Concept' },
   },
   color: {
-    bgRed: { color: '#F3C9C9', label: 'c/r' },
-    bgYellow: { color: '#FEF3CD', label: 'c/y' },
-    bgGreen: { color: '#CEFACD', label: 'c/g' },
-    bgBlue: { color: '#CDE9FA', label: 'c/b' },
+    bgRed: { color: '#8C2121', label: 'c/r' },
+    bgYellow: { color: '#8C7421', label: 'c/y' },
+    bgGreen: { color: '#396A26', label: 'c/g' },
+    bgBlue: { color: '#21648C', label: 'c/b' },
     lineRed: { color: '#C0392B', label: 'c/r' },
     lineOrange: { color: '#B9770E', label: 'c/y' },
     lineGreen: { color: '#1E8449', label: 'c/g' },
@@ -136,8 +148,11 @@ export function normalizePreset(name: string, raw: any): TagPreset | null {
       const sl = raw[k] && typeof raw[k] === 'object' ? raw[k] : {};
       const label = typeof sl.label === 'string' ? sl.label.trim() : '';
       if (label && !LABEL_RE.test(label)) return null;
+      let color = normalizeHex(sl.color, DEFAULT_SLOT_COLORS[k]);
+      // 0.8.0 的淡色默认值 → 迁回旧 CSS 的深色可读默认（用户主动选的其他颜色不动）
+      if (LEGACY_BG_DEFAULT_COLORS[k] && color === LEGACY_BG_DEFAULT_COLORS[k]) color = DEFAULT_SLOT_COLORS[k];
       out[k] = {
-        color: normalizeHex(sl.color, DEFAULT_SLOT_COLORS[k]),
+        color,
         label: label || base[k].label,
       };
     }

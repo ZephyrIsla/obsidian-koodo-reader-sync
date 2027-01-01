@@ -1418,6 +1418,8 @@ def cmd_job(args, cfg):
                     "plan": plan,
                     "forceOverwrite": bool(st_book.get("forceOverwrite")),
                     "tagPreset": str(st_book.get("tagPreset") or ""),
+                    # 每本书指定的输出文件夹（空 = 跟随全局映射）；state 重写时必须保留
+                    "targetFolder": str(st_book.get("targetFolder") or ""),
                 }
         except Exception as e:
             res["status"] = "error"

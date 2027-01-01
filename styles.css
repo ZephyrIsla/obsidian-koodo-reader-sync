@@ -1749,6 +1749,7 @@
 }
 .koodo-preset-tab,
 .koodo-preset-add,
+.koodo-preset-rename,
 .koodo-preset-del,
 .koodo-preset-reset {
   height: 26px;
@@ -1772,6 +1773,37 @@
 .koodo-preset-del:disabled {
   opacity: 0.45;
   cursor: not-allowed;
+}
+.koodo-preset-rename-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.koodo-preset-rename-input {
+  flex: 1 1 180px;
+  min-width: 0;
+  max-width: 280px;
+  height: 26px;
+  font-size: 12px;
+  padding: 0 8px;
+}
+.koodo-preset-rename-ok,
+.koodo-preset-rename-cancel {
+  height: 26px;
+  padding: 0 10px;
+  border-radius: 6px;
+  border: 1px solid var(--background-modifier-border);
+  background: var(--background-primary);
+  color: var(--text-normal);
+  font-size: 12px;
+  line-height: 1;
+  cursor: pointer;
+  box-shadow: none;
+}
+.koodo-preset-rename-ok {
+  background: var(--interactive-accent);
+  border-color: var(--interactive-accent);
+  color: var(--text-on-accent);
 }
 .koodo-preset-group-title {
   margin-top: 6px;
@@ -1820,6 +1852,44 @@
 }
 .koodo-preset-status {
   margin: 2px 0 0 0;
+}
+.koodo-preset-dynamic {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.koodo-detail-folder-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 8px 0 4px 0;
+}
+.koodo-detail-folder-label {
+  flex: 0 0 auto;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-normal);
+  white-space: nowrap;
+}
+.koodo-detail-folder-input {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 28px;
+  font-size: 12px;
+  padding: 0 8px;
+}
+.koodo-detail-folder-hint {
+  font-size: 11.5px;
+  color: var(--text-muted);
+  line-height: 1.45;
+  margin: 0 0 8px 0;
+  word-break: break-all;
+}
+.koodo-detail-move-btn {
+  width: 100%;
+  height: 28px;
+  margin: 0 0 8px 0;
+  font-size: 12px;
 }
 .koodo-detail-preset-row {
   display: flex;

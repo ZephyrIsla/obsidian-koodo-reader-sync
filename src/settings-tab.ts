@@ -20,10 +20,49 @@ const CALIBRE_DOWNLOAD_URL: Record<string, string> = {
 export class KoodoSyncSettingTab extends PluginSettingTab {
   plugin: KoodoSyncPlugin;
   private searchQuery = '';
+  /** 标签预设编辑器当前正在编辑的预设名（和「默认标签预设」解耦；切 tab 只原地重绘编辑器） */
+  private editingPreset = '';
 
   constructor(app: App, plugin: KoodoSyncPlugin) {
     super(app, plugin);
     this.plugin = plugin;
+  }
+
+  /** 设置页滚动容器（Obsidian 里通常是 containerEl 的某个可滚动祖先） */
+  private scrollerEl(): HTMLElement | null {
+    try {
+      let el: HTMLElement | null = this.containerEl;
+      while (el) {
+        let ov = '';
+        try {
+          if (typeof getComputedStyle === 'function') ov = String(getComputedStyle(el).overflowY || '');
+        } catch (e) {
+          ov = '';
+        }
+        if (/(auto|scroll|overlay)/.test(ov)) return el;
+        el = el.parentElement;
+      }
+    } catch (e) {
+      // fall through
+    }
+    return this.containerEl || null;
+  }
+
+  /** 整页重绘（如切换语言）时保持原滚动位置，不跳回顶部 */
+  private redisplayKeepScroll(): void {
+    const sc = this.scrollerEl();
+    const top = sc ? Number(sc.scrollTop) || 0 : 0;
+    this.display();
+    const restore = (): void => {
+      const s2 = this.scrollerEl();
+      if (s2) s2.scrollTop = top;
+    };
+    restore();
+    try {
+      if (typeof requestAnimationFrame === 'function') requestAnimationFrame(restore);
+    } catch (e) {
+      // ignore
+    }
   }
 
   display(): void {
@@ -33,6 +72,9 @@ export class KoodoSyncSettingTab extends PluginSettingTab {
     const t = (key: Parameters<KoodoSyncPlugin['t']>[0], params?: Record<string, string | number>) =>
       plugin.t(key, params);
     const s = plugin.settings;
+    let defaultPresetDd: any = null;
+    let colorStyleDd: any = null;
+    let markStyleDd: any = null;
 
     // 顶部搜索框：按设置项名称 / 说明 / 按钮文字过滤设置项（清空恢复全部）
     const search = createSearchBox(containerEl, {
@@ -61,7 +103,7 @@ export class KoodoSyncSettingTab extends PluginSettingTab {
           s.language = v as LanguageSetting;
           await plugin.saveSettings();
           plugin.refreshLocale();
-          this.display();
+          this.redisplayKeepScroll();
         });
       });
 
@@ -168,6 +210,48 @@ export class KoodoSyncSettingTab extends PluginSettingTab {
       });
 
     new Setting(containerEl)
+      .setName(t('settings.folderMode.name'))
+      .setDesc(t('settings.folderMode.desc'))
+      .addDropdown((dd) => {
+        dd.addOption('flat', t('settings.folderMode.flat'));
+        dd.addOption('shelf', t('settings.folderMode.shelf'));
+        dd.addOption('manual', t('settings.folderMode.manual'));
+        dd.setValue(s.folderMode);
+        dd.onChange(async (v) => {
+          s.folderMode = v === 'shelf' || v === 'manual' ? v : 'flat';
+          await plugin.saveSettings();
+        });
+      });
+
+    const folderMoveStatus = containerEl.createDiv({ cls: 'koodo-setting-status' });
+    new Setting(containerEl)
+      .setName(t('settings.folderMigrate.name'))
+      .setDesc(t('settings.folderMigrate.desc'))
+      .addButton((btn) => {
+        btn.setButtonText(t('settings.folderMigrate.button')).onClick(async () => {
+          if (plugin.isBusy()) {
+            folderMoveStatus.setText(t('shelf.busy'));
+            folderMoveStatus.addClass('mod-warning');
+            return;
+          }
+          btn.setDisabled(true);
+          folderMoveStatus.removeClass('mod-warning');
+          folderMoveStatus.setText(t('settings.folderMigrate.running'));
+          try {
+            const r = await plugin.moveImportedBooks();
+            folderMoveStatus.setText(
+              t('settings.folderMigrate.done', { moved: r.moved, skipped: r.skipped, failed: r.failed })
+            );
+            if (r.failed > 0) folderMoveStatus.addClass('mod-warning');
+          } catch (e) {
+            folderMoveStatus.setText(plugin.describeError(e));
+            folderMoveStatus.addClass('mod-warning');
+          }
+          btn.setDisabled(false);
+        });
+      });
+
+    new Setting(containerEl)
       .setName(t('settings.indexPage.name'))
       .setDesc(t('settings.indexPage.desc'))
       .addText((text) => {
@@ -223,10 +307,11 @@ export class KoodoSyncSettingTab extends PluginSettingTab {
       .setName(t('settings.preset.name'))
       .setDesc(t('settings.preset.desc'))
       .addDropdown((dd) => {
+        defaultPresetDd = dd;
         for (const name of Object.keys(s.tagPresets)) dd.addOption(name, name);
         dd.setValue(s.tagPreset);
         dd.onChange(async (v) => {
-          s.tagPreset = v;
+          s.tagPreset = s.tagPresets[v] ? v : s.tagPreset;
           await plugin.saveSettings();
         });
       });
@@ -235,6 +320,7 @@ export class KoodoSyncSettingTab extends PluginSettingTab {
       .setName(t('settings.colorStyle.name'))
       .setDesc(t('settings.colorStyle.desc'))
       .addDropdown((dd) => {
+        colorStyleDd = dd;
         dd.addOption('background', t('settings.style.background'));
         dd.addOption('underline', t('settings.style.underline'));
         dd.addOption('wavy', t('settings.style.wavy'));
@@ -243,7 +329,6 @@ export class KoodoSyncSettingTab extends PluginSettingTab {
         dd.onChange(async (v) => {
           s.colorStyle = v === 'off' || v === 'underline' || v === 'wavy' ? v : 'background';
           await plugin.saveSettings();
-          this.display();
         });
       });
 
@@ -251,6 +336,7 @@ export class KoodoSyncSettingTab extends PluginSettingTab {
       .setName(t('settings.markStyle.name'))
       .setDesc(t('settings.markStyle.desc'))
       .addDropdown((dd) => {
+        markStyleDd = dd;
         dd.addOption('background', t('settings.style.background'));
         dd.addOption('underline', t('settings.style.underline'));
         dd.addOption('wavy', t('settings.style.wavy'));
@@ -266,84 +352,44 @@ export class KoodoSyncSettingTab extends PluginSettingTab {
     const editor = containerEl.createDiv({ cls: 'koodo-preset-editor' });
     editor.createDiv({ cls: 'koodo-preset-editor-title', text: t('settings.presetsEditor.name') });
     editor.createDiv({ cls: 'koodo-preset-editor-desc', text: t('settings.presetsEditor.desc') });
+    const presetDyn = editor.createDiv({ cls: 'koodo-preset-dynamic' });
+    editor.appendChild(presetStatus);
 
-    let activePreset = s.tagPreset;
-    if (!s.tagPresets[activePreset]) activePreset = Object.keys(s.tagPresets)[0] || 'semantic';
+    const setPresetStatus = (msg: string, warn = false): void => {
+      presetStatus.setText(msg);
+      presetStatus.toggleClass('mod-warning', !!warn);
+    };
+
+    /** 顶部「默认标签预设」下拉跟随预设增删同步（不重绘整页） */
+    const refreshDefaultPresetDropdown = (): void => {
+      const dd: any = defaultPresetDd;
+      if (!dd) return;
+      const names = Object.keys(s.tagPresets);
+      const sel: any = dd.selectEl;
+      if (sel && typeof sel.replaceChildren === 'function') {
+        sel.replaceChildren();
+        for (const name of names) {
+          const opt = document.createElement('option');
+          opt.value = name;
+          opt.textContent = name;
+          sel.appendChild(opt);
+        }
+      }
+      try {
+        if (typeof dd.setValue === 'function') dd.setValue(s.tagPreset);
+      } catch (e) {
+        // ignore
+      }
+      if (sel) sel.value = s.tagPreset;
+    };
 
     const commitPresets = async (msg = ''): Promise<void> => {
       s.tagPresets = clonePresets(s.tagPresets);
       if (!s.tagPresets[s.tagPreset]) s.tagPreset = Object.keys(s.tagPresets)[0] || 'semantic';
-      presetStatus.setText(msg);
-      presetStatus.toggleClass('mod-warning', false);
+      setPresetStatus(msg);
       await plugin.saveSettings();
     };
 
-    const tabs = editor.createDiv({ cls: 'koodo-preset-tabs' });
-    for (const name of Object.keys(s.tagPresets)) {
-      const tb = tabs.createEl('button', {
-        cls: 'koodo-preset-tab' + (name === activePreset ? ' is-active' : ''),
-        text: name,
-        attr: { type: 'button', 'data-preset': name },
-      });
-      tb.addEventListener('click', () => {
-        activePreset = name;
-        this.display();
-      });
-    }
-    const addBtn = tabs.createEl('button', {
-      cls: 'koodo-preset-add',
-      text: t('settings.presetsEditor.add'),
-      attr: { type: 'button' },
-    }) as HTMLButtonElement;
-    addBtn.disabled = Object.keys(s.tagPresets).length >= MAX_TAG_PRESETS;
-    addBtn.addEventListener('click', async () => {
-      if (Object.keys(s.tagPresets).length >= MAX_TAG_PRESETS) return;
-      let n = 1;
-      while (s.tagPresets['preset' + n]) n++;
-      const newName = 'preset' + n;
-      const base: TagPreset = clonePresets({ semantic: DEFAULT_TAG_PRESETS.semantic }).semantic;
-      s.tagPresets[newName] = clonePresets({ [newName]: base })[newName];
-      activePreset = newName;
-      await commitPresets(t('settings.presetsEditor.added', { name: newName }));
-      this.display();
-    });
-    const delBtn = tabs.createEl('button', {
-      cls: 'koodo-preset-del',
-      text: t('settings.presetsEditor.remove'),
-      attr: { type: 'button' },
-    }) as HTMLButtonElement;
-    const namesAll = Object.keys(s.tagPresets);
-    delBtn.disabled = namesAll.length <= 1;
-    delBtn.addEventListener('click', async () => {
-      const names = Object.keys(s.tagPresets);
-      if (names.length <= 1 || !s.tagPresets[activePreset]) return;
-      delete s.tagPresets[activePreset];
-      if (s.tagPreset === activePreset) s.tagPreset = Object.keys(s.tagPresets)[0];
-      activePreset = s.tagPreset;
-      await commitPresets(t('settings.presetsEditor.removed', { name: activePreset }));
-      this.display();
-    });
-    const resetBtn = tabs.createEl('button', {
-      cls: 'koodo-preset-reset',
-      text: t('settings.presetsEditor.reset'),
-      attr: { type: 'button' },
-    });
-    resetBtn.addEventListener('click', async () => {
-      s.tagPresets = clonePresets(DEFAULT_TAG_PRESETS);
-      s.tagPreset = 'semantic';
-      s.colorStyle = 'background';
-      s.markStyle = 'underline';
-      activePreset = 'semantic';
-      await commitPresets(t('settings.presetsEditor.resetDone'));
-      this.display();
-    });
-
-    const activeMap: TagPreset = s.tagPresets[activePreset] || clonePresets({ semantic: DEFAULT_TAG_PRESETS.semantic }).semantic;
-    if (!s.tagPresets[activePreset]) s.tagPresets[activePreset] = activeMap;
-    const groups: Array<{ key: string; slots: TagSlotKey[] }> = [
-      { key: 'background', slots: ['bgRed', 'bgYellow', 'bgGreen', 'bgBlue'] },
-      { key: 'line', slots: ['lineRed', 'lineOrange', 'lineGreen', 'lineBlue'] },
-    ];
     const slotLabelKey: Record<TagSlotKey, string> = {
       bgRed: 'settings.slot.bgRed',
       bgYellow: 'settings.slot.bgYellow',
@@ -354,45 +400,229 @@ export class KoodoSyncSettingTab extends PluginSettingTab {
       lineGreen: 'settings.slot.lineGreen',
       lineBlue: 'settings.slot.lineBlue',
     };
-    for (const g of groups) {
-      editor.createDiv({ cls: 'koodo-preset-group-title', text: t(g.key === 'background' ? 'settings.presetsEditor.groupBg' : 'settings.presetsEditor.groupLine') });
-      for (const slot of ALL_SLOTS.filter((x) => (g.slots as string[]).includes(x))) {
-        const row = editor.createDiv({ cls: 'koodo-preset-row', attr: { 'data-slot': slot } });
-        row.createSpan({ cls: 'koodo-preset-slot-name', text: t(slotLabelKey[slot] as any) });
-        const colorInput = row.createEl('input', {
-          cls: 'koodo-preset-color',
-          attr: { type: 'color', 'aria-label': t(slotLabelKey[slot] as any) },
-        }) as HTMLInputElement;
-        colorInput.value = activeMap[slot].color;
-        const labelInput = row.createEl('input', {
-          cls: 'koodo-preset-label',
-          attr: { type: 'text', placeholder: t('settings.presetsEditor.labelPlaceholder') },
-        }) as HTMLInputElement;
-        labelInput.value = activeMap[slot].label;
-        const sw = row.createSpan({ cls: 'koodo-preset-swatch' });
-        sw.setAttr('style', `--koodo-swatch:${activeMap[slot].color}`);
-        colorInput.addEventListener('input', async () => {
-          const hex = String(colorInput.value || '').toUpperCase();
-          if (!/^#[0-9A-F]{6}$/.test(hex)) return;
-          s.tagPresets[activePreset][slot].color = hex;
-          sw.setAttr('style', `--koodo-swatch:${hex}`);
-          await plugin.saveSettings();
+    const groups: Array<{ key: string; slots: TagSlotKey[] }> = [
+      { key: 'background', slots: ['bgRed', 'bgYellow', 'bgGreen', 'bgBlue'] },
+      { key: 'line', slots: ['lineRed', 'lineOrange', 'lineGreen', 'lineBlue'] },
+    ];
+
+    // 当前是否展开「重命名当前预设」输入行
+    let renamingPreset = false;
+
+    // 只重绘编辑器自身：切预设 / 增删 / 改名 / 恢复默认都不重建整页、不动滚动位置
+    const renderPresetEditor = (): void => {
+      presetDyn.empty();
+      const names = Object.keys(s.tagPresets);
+      let active = this.editingPreset;
+      if (!active || !s.tagPresets[active]) {
+        active = s.tagPresets[s.tagPreset] ? s.tagPreset : names[0] || 'semantic';
+      }
+      this.editingPreset = active;
+
+      const tabs = presetDyn.createDiv({ cls: 'koodo-preset-tabs' });
+      for (const name of names) {
+        const tb = tabs.createEl('button', {
+          cls: 'koodo-preset-tab' + (name === active ? ' is-active' : ''),
+          text: name,
+          attr: { type: 'button', 'data-preset': name },
         });
-        labelInput.addEventListener('change', async () => {
-          const label = String(labelInput.value || '').trim();
-          if (label && !/^[A-Za-z0-9_/-]+$/.test(label)) {
-            presetStatus.setText(t('settings.presetsEditor.invalidLabel'));
-            presetStatus.addClass('mod-warning');
-            labelInput.addClass('mod-warning');
-            return;
-          }
-          labelInput.removeClass('mod-warning');
-          s.tagPresets[activePreset][slot].label = label;
-          await commitPresets('');
+        tb.addEventListener('click', () => {
+          if (this.editingPreset === name) return;
+          this.editingPreset = name;
+          renamingPreset = false;
+          setPresetStatus('');
+          renderPresetEditor();
         });
       }
-    }
-    editor.appendChild(presetStatus);
+      const addBtn = tabs.createEl('button', {
+        cls: 'koodo-preset-add',
+        text: t('settings.presetsEditor.add'),
+        attr: { type: 'button' },
+      }) as HTMLButtonElement;
+      addBtn.disabled = names.length >= MAX_TAG_PRESETS;
+      addBtn.addEventListener('click', async () => {
+        if (Object.keys(s.tagPresets).length >= MAX_TAG_PRESETS) return;
+        let n = 1;
+        while (s.tagPresets['preset' + n]) n++;
+        const newName = 'preset' + n;
+        const base: TagPreset = clonePresets({ semantic: DEFAULT_TAG_PRESETS.semantic }).semantic;
+        s.tagPresets[newName] = clonePresets({ [newName]: base })[newName];
+        this.editingPreset = newName;
+        renamingPreset = false;
+        await commitPresets(t('settings.presetsEditor.added', { name: newName }));
+        refreshDefaultPresetDropdown();
+        renderPresetEditor();
+      });
+      const renameBtn = tabs.createEl('button', {
+        cls: 'koodo-preset-rename',
+        text: t('settings.presetsEditor.rename'),
+        attr: { type: 'button', title: t('settings.presetsEditor.renameTip') },
+      });
+      renameBtn.addEventListener('click', () => {
+        renamingPreset = true;
+        setPresetStatus('');
+        renderPresetEditor();
+      });
+      const delBtn = tabs.createEl('button', {
+        cls: 'koodo-preset-del',
+        text: t('settings.presetsEditor.remove'),
+        attr: { type: 'button' },
+      }) as HTMLButtonElement;
+      delBtn.disabled = names.length <= 1;
+      delBtn.addEventListener('click', async () => {
+        const curNames = Object.keys(s.tagPresets);
+        if (curNames.length <= 1 || !s.tagPresets[active]) return;
+        const removed = active;
+        delete s.tagPresets[removed];
+        if (s.tagPreset === removed) s.tagPreset = Object.keys(s.tagPresets)[0];
+        this.editingPreset = s.tagPreset;
+        renamingPreset = false;
+        await commitPresets(t('settings.presetsEditor.removed', { name: removed }));
+        refreshDefaultPresetDropdown();
+        renderPresetEditor();
+      });
+      const resetBtn = tabs.createEl('button', {
+        cls: 'koodo-preset-reset',
+        text: t('settings.presetsEditor.reset'),
+        attr: { type: 'button' },
+      });
+      resetBtn.addEventListener('click', async () => {
+        s.tagPresets = clonePresets(DEFAULT_TAG_PRESETS);
+        s.tagPreset = 'semantic';
+        s.colorStyle = 'background';
+        s.markStyle = 'underline';
+        this.editingPreset = 'semantic';
+        renamingPreset = false;
+        await commitPresets(t('settings.presetsEditor.resetDone'));
+        refreshDefaultPresetDropdown();
+        try {
+          if (colorStyleDd && typeof colorStyleDd.setValue === 'function') colorStyleDd.setValue(s.colorStyle);
+          if (markStyleDd && typeof markStyleDd.setValue === 'function') markStyleDd.setValue(s.markStyle);
+        } catch (e) {
+          // ignore
+        }
+        renderPresetEditor();
+      });
+
+      // 重命名当前预设：就地展开一行输入框；各书单独指定的旧预设名跟着改
+      if (renamingPreset) {
+        const bar = presetDyn.createDiv({ cls: 'koodo-preset-rename-row' });
+        const rInput = bar.createEl('input', {
+          cls: 'koodo-preset-rename-input',
+          attr: {
+            type: 'text',
+            placeholder: t('settings.presetsEditor.renamePlaceholder'),
+            'aria-label': t('settings.presetsEditor.rename'),
+          },
+        }) as HTMLInputElement;
+        rInput.value = active;
+        const okBtn = bar.createEl('button', {
+          cls: 'koodo-preset-rename-ok',
+          text: t('settings.presetsEditor.renameOk'),
+          attr: { type: 'button' },
+        });
+        const cancelBtn = bar.createEl('button', {
+          cls: 'koodo-preset-rename-cancel',
+          text: t('settings.presetsEditor.renameCancel'),
+          attr: { type: 'button' },
+        });
+        const submitRename = async (): Promise<void> => {
+          const nn = String(rInput.value || '').trim();
+          if (!nn || nn === active) {
+            renamingPreset = false;
+            setPresetStatus('');
+            renderPresetEditor();
+            return;
+          }
+          if (nn.length > 40) {
+            setPresetStatus(t('settings.presetsEditor.renameTooLong'), true);
+            return;
+          }
+          if (s.tagPresets[nn]) {
+            setPresetStatus(t('settings.presetsEditor.renameDup', { name: nn }), true);
+            rInput.addClass('mod-warning');
+            return;
+          }
+          const rebuilt: Record<string, TagPreset> = {};
+          for (const [k, v] of Object.entries(s.tagPresets)) rebuilt[k === active ? nn : k] = v;
+          s.tagPresets = rebuilt;
+          if (s.tagPreset === active) s.tagPreset = nn;
+          plugin.renameBookTagPreset(active, nn);
+          this.editingPreset = nn;
+          renamingPreset = false;
+          await commitPresets(t('settings.presetsEditor.renamed', { from: active, to: nn }));
+          refreshDefaultPresetDropdown();
+          renderPresetEditor();
+        };
+        okBtn.addEventListener('click', () => void submitRename());
+        cancelBtn.addEventListener('click', () => {
+          renamingPreset = false;
+          setPresetStatus('');
+          renderPresetEditor();
+        });
+        rInput.addEventListener('keydown', (ev: any) => {
+          if (ev && ev.key === 'Enter') {
+            if (typeof ev.preventDefault === 'function') ev.preventDefault();
+            void submitRename();
+          } else if (ev && ev.key === 'Escape') {
+            renamingPreset = false;
+            setPresetStatus('');
+            renderPresetEditor();
+          }
+        });
+        try {
+          setTimeout(() => {
+            try {
+              rInput.focus();
+              if (typeof rInput.select === 'function') rInput.select();
+            } catch (e) {
+              // ignore
+            }
+          }, 0);
+        } catch (e) {
+          // ignore
+        }
+      }
+
+      const activeMap: TagPreset = s.tagPresets[active];
+      for (const g of groups) {
+        presetDyn.createDiv({ cls: 'koodo-preset-group-title', text: t(g.key === 'background' ? 'settings.presetsEditor.groupBg' : 'settings.presetsEditor.groupLine') });
+        for (const slot of ALL_SLOTS.filter((x) => (g.slots as string[]).includes(x))) {
+          const row = presetDyn.createDiv({ cls: 'koodo-preset-row', attr: { 'data-slot': slot } });
+          row.createSpan({ cls: 'koodo-preset-slot-name', text: t(slotLabelKey[slot] as any) });
+          const colorInput = row.createEl('input', {
+            cls: 'koodo-preset-color',
+            attr: { type: 'color', 'aria-label': t(slotLabelKey[slot] as any) },
+          }) as HTMLInputElement;
+          colorInput.value = activeMap[slot].color;
+          const labelInput = row.createEl('input', {
+            cls: 'koodo-preset-label',
+            attr: { type: 'text', placeholder: t('settings.presetsEditor.labelPlaceholder') },
+          }) as HTMLInputElement;
+          labelInput.value = activeMap[slot].label;
+          const sw = row.createSpan({ cls: 'koodo-preset-swatch' });
+          sw.setAttr('style', `--koodo-swatch:${activeMap[slot].color}`);
+          colorInput.addEventListener('input', async () => {
+            const hex = String(colorInput.value || '').toUpperCase();
+            if (!/^#[0-9A-F]{6}$/.test(hex)) return;
+            s.tagPresets[active][slot].color = hex;
+            sw.setAttr('style', `--koodo-swatch:${hex}`);
+            await plugin.saveSettings();
+          });
+          labelInput.addEventListener('change', async () => {
+            const label = String(labelInput.value || '').trim();
+            if (label && !/^[A-Za-z0-9_/-]+$/.test(label)) {
+              setPresetStatus(t('settings.presetsEditor.invalidLabel'), true);
+              labelInput.addClass('mod-warning');
+              return;
+            }
+            labelInput.removeClass('mod-warning');
+            s.tagPresets[active][slot].label = label;
+            await commitPresets('');
+          });
+        }
+      }
+    };
+    renderPresetEditor();
 
     // ------------------------------------------------------------ 同步（本阶段只保存设置）
     new Setting(containerEl).setName(t('settings.sync.heading')).setHeading();
@@ -413,6 +643,16 @@ export class KoodoSyncSettingTab extends PluginSettingTab {
       .addToggle((tg) => {
         tg.setValue(s.noteBlankLine).onChange(async (v) => {
           s.noteBlankLine = v;
+          await plugin.saveSettings();
+        });
+      });
+
+    new Setting(containerEl)
+      .setName(t('settings.itemDate.name'))
+      .setDesc(t('settings.itemDate.desc'))
+      .addToggle((tg) => {
+        tg.setValue(s.showItemDate).onChange(async (v) => {
+          s.showItemDate = v;
           await plugin.saveSettings();
         });
       });

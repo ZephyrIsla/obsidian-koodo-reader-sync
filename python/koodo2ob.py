@@ -50,27 +50,32 @@ TAG_SLOT_KEYS = ["bgRed", "bgYellow", "bgGreen", "bgBlue", "lineRed", "lineOrang
 BG_SLOTS = TAG_SLOT_KEYS[:4]
 LINE_SLOTS = TAG_SLOT_KEYS[4:]
 MAX_TAG_PRESETS = 4
+# 背景高亮（Koodo 淡色底）默认字体颜色 = 旧 CSS 片段的「背景色 → 整行深色文字」映射（浅色主题整行色），
+# 保证在浅色底上可读：红 #F3C9C9→#8C2121、黄 #FEF3CD→#8C7421、绿 #CEFACD→#396A26、蓝 #CDE9FA→#21648C。
 DEFAULT_SLOT_COLORS = {
-    "bgRed": "#F3C9C9", "bgYellow": "#FEF3CD", "bgGreen": "#CEFACD", "bgBlue": "#CDE9FA",
+    "bgRed": "#8C2121", "bgYellow": "#8C7421", "bgGreen": "#396A26", "bgBlue": "#21648C",
     # 线条系（下划线/波浪线）做字体颜色时用同色系柔和版，保证可读性
     "lineRed": "#C0392B", "lineOrange": "#B9770E", "lineGreen": "#1E8449", "lineBlue": "#2471A3",
 }
+# 0.8.0 曾把背景淡色本身当作默认字体颜色；读到这些旧默认值时迁移回上面的深色默认
+LEGACY_BG_DEFAULT_COLORS = {"bgRed": "#F3C9C9", "bgYellow": "#FEF3CD",
+                            "bgGreen": "#CEFACD", "bgBlue": "#CDE9FA"}
 DEFAULT_TAG_PRESETS = {
     "semantic": {
-        "bgRed": {"color": "#F3C9C9", "label": "Claim"},
-        "bgYellow": {"color": "#FEF3CD", "label": "Reasoning"},
-        "bgGreen": {"color": "#CEFACD", "label": "Example"},
-        "bgBlue": {"color": "#CDE9FA", "label": "Concept"},
+        "bgRed": {"color": "#8C2121", "label": "Claim"},
+        "bgYellow": {"color": "#8C7421", "label": "Reasoning"},
+        "bgGreen": {"color": "#396A26", "label": "Example"},
+        "bgBlue": {"color": "#21648C", "label": "Concept"},
         "lineRed": {"color": "#C0392B", "label": "Claim"},
         "lineOrange": {"color": "#B9770E", "label": "Reasoning"},
         "lineGreen": {"color": "#1E8449", "label": "Example"},
         "lineBlue": {"color": "#2471A3", "label": "Concept"},
     },
     "color": {
-        "bgRed": {"color": "#F3C9C9", "label": "c/r"},
-        "bgYellow": {"color": "#FEF3CD", "label": "c/y"},
-        "bgGreen": {"color": "#CEFACD", "label": "c/g"},
-        "bgBlue": {"color": "#CDE9FA", "label": "c/b"},
+        "bgRed": {"color": "#8C2121", "label": "c/r"},
+        "bgYellow": {"color": "#8C7421", "label": "c/y"},
+        "bgGreen": {"color": "#396A26", "label": "c/g"},
+        "bgBlue": {"color": "#21648C", "label": "c/b"},
         "lineRed": {"color": "#C0392B", "label": "c/r"},
         "lineOrange": {"color": "#B9770E", "label": "c/y"},
         "lineGreen": {"color": "#1E8449", "label": "c/g"},
@@ -146,7 +151,10 @@ def normalize_preset(name, raw):
             label = str(sl.get("label") or "").strip()
             if label and not _LABEL_RE.match(label):
                 return None
-            out[k] = {"color": _norm_hex(sl.get("color"), DEFAULT_SLOT_COLORS[k]),
+            color = _norm_hex(sl.get("color"), DEFAULT_SLOT_COLORS[k])
+            if LEGACY_BG_DEFAULT_COLORS.get(k) == color:
+                color = DEFAULT_SLOT_COLORS[k]
+            out[k] = {"color": color,
                       "label": label if "label" in sl else base[k]["label"]}
         return out
     # 旧版 {hex: label}
@@ -304,6 +312,8 @@ DEFAULT_CONFIG = {
     # 引文与批注之间是否空一行（默认关：引文和批注紧挨着，同一段落，块 ID 落在批注末尾；
     # 开启：引文与批注分开两段，块 ID 落在引文末尾）
     "note_blank_line": False,
+    # 每条高亮 / 批注上方加一行灰色小字时间（用 key 毫秒时间戳 → 本地 YYYY/MM/DD HH:mm:ss；默认关）
+    "show_item_date": False,
     # 手改过的文件：Koodo 新增标注时只把新增条目插到原文对应位置（前后块 ID 之间 / 所在小标题末尾 / 文末），
     # 不覆盖已有文字（默认开）
     "append_to_edited": True,
@@ -1960,6 +1970,18 @@ def block_id_for(key):
     return ("k-" + s) if s else ""
 
 
+def item_time_label(rec):
+    """标注的完整时间：notes.key 是写入时的毫秒时间戳，按本地时区格式化成 YYYY/MM/DD HH:mm:ss
+    （与 Koodo 卡片 / 插件高亮面板一致）；key 非数字时退回 date（仅年月日）。"""
+    key = str((rec or {}).get("key") or "").strip()
+    if key.isdigit() and len(key) >= 12:
+        try:
+            return time.strftime("%Y/%m/%d %H:%M:%S", time.localtime(int(key) / 1000.0))
+        except Exception:
+            pass
+    return str((rec or {}).get("date") or "").strip()
+
+
 def _render_root_block(rec, kids, cfg):
     """渲染一条 root 标注（连同二次高亮 kids）为一段文本。
 
@@ -1995,6 +2017,7 @@ def _render_root_block(rec, kids, cfg):
 
     bid = block_id_for(rec.get("key") or "")
     id_tok = ("^" + bid) if (use_ids and bid) else ""
+    show_item_date = bool(cfg.get("show_item_date", False))
 
     notes = []
     if rec.get("notes"):
@@ -2058,6 +2081,11 @@ def _render_root_block(rec, kids, cfg):
         sep = ("\n" * (gap + 1)) if gap > 0 else "\n"
         text = sep.join(note_lines)
         count = 1
+    if text and show_item_date:
+        dt = item_time_label(rec)
+        if dt:
+            # 灰色小字紧贴条目上方、不空行（行内 HTML span + 单换行，仍在同一段落里，块 ID 仍在该段末尾）
+            text = '<span class="koodo-item-date">%s</span>\n%s' % (dt, text)
     return text, count, tags, copies
 
 
@@ -3157,10 +3185,16 @@ AUTO_END = "/* ===== AUTO-TAGS:END ===== */"
 
 # 已知高亮色：(整行文字, 胶囊底, 胶囊字, 深色主题整行)
 CSS_SWATCH = {
+    # 旧背景色键（兼容旧配置 / 旧 hex 预设）
     "#FEF3CD": ("#8C7421", "#F3E2AC", "#6B5714", "#D8BE63"),
     "#CDE9FA": ("#21648C", "#C4DFF2", "#164A6B", "#77AEDA"),
     "#CEFACD": ("#396A26", "#C9E8B8", "#2A4F1A", "#7FB86A"),
     "#F3C9C9": ("#8C2121", "#EFC0C0", "#6B1414", "#D98A8A"),
+    # 新默认字体颜色本身（背景槽默认值）→ 沿用同一套浅/深/胶囊配色
+    "#8C7421": ("#8C7421", "#F3E2AC", "#6B5714", "#D8BE63"),
+    "#21648C": ("#21648C", "#C4DFF2", "#164A6B", "#77AEDA"),
+    "#396A26": ("#396A26", "#C9E8B8", "#2A4F1A", "#7FB86A"),
+    "#8C2121": ("#8C2121", "#EFC0C0", "#6B1414", "#D98A8A"),
 }
 
 
@@ -3289,6 +3323,7 @@ def build_tag_css(cfg):
         lines.append(",\n".join(".theme-dark " + x for x in ed) + f" {{ color: {dark}; }}")
         lines.append(",\n".join(".theme-dark " + x for x in ch) + " { opacity: .85; }")
         lines.append("")
+    lines.append(".koodo-item-date { color: var(--text-faint); font-size: 0.84em; line-height: 1.4; margin-bottom: 0.05em; }")
     lines.append(AUTO_END)
     return "\n".join(lines)
 
