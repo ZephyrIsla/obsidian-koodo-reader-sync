@@ -372,6 +372,31 @@ export class BookDetailPage {
     });
     forceBtn.addEventListener('click', () => this.toggleForceOverwrite());
 
+    // 选择标签预设：默认跟随全局默认预设；每本书可单独指定（存 state.books[key].tagPreset，空=跟随全局）
+    const presetRow = panel.createDiv({ cls: 'koodo-detail-preset-row' });
+    presetRow.createSpan({ cls: 'koodo-detail-preset-label', text: this.t('detail.presetLabel') });
+    const presetSel = presetRow.createEl('select', {
+      cls: 'koodo-detail-preset-select',
+      attr: { 'aria-label': this.t('detail.presetLabel') },
+    }) as HTMLSelectElement;
+    const curPreset = this.plugin.bookTagPreset(this.bookKey);
+    const presetNames = Object.keys(this.plugin.settings.tagPresets || {});
+    const followOpt = presetSel.createEl('option', {
+      text: this.t('detail.presetFollowGlobal', { name: this.plugin.settings.tagPreset }),
+      attr: { value: '' },
+    }) as HTMLOptionElement;
+    void followOpt;
+    for (const name of presetNames) {
+      const opt = presetSel.createEl('option', { text: name, attr: { value: name } }) as HTMLOptionElement;
+      void opt;
+    }
+    presetSel.value = curPreset && presetNames.includes(curPreset) ? curPreset : '';
+    presetSel.addEventListener('change', () => {
+      this.plugin.setBookTagPreset(this.bookKey, presetSel.value);
+      this.savedFlash = this.t('detail.presetSaved');
+      this.renderSidebar();
+    });
+
     const seg = panel.createDiv({ cls: 'koodo-seg koodo-detail-modes' });
     const modes: Array<{ m: Mode; key: MessageKey }> = [
       { m: 'default', key: 'detail.mode.default' },

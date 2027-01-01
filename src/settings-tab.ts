@@ -5,11 +5,12 @@ import { detectKoodoDir } from './bridge';
 import type { LanguageSetting } from './i18n';
 import {
   DEFAULT_TAG_PRESETS,
+  MAX_TAG_PRESETS,
   clonePresets,
   koodoDirLooksValid,
   normalizeKoodoDir,
-  parseTagPresets,
 } from './settings-data';
+import { ALL_SLOTS, type TagPreset, type TagSlotKey } from './tag-presets';
 
 const CALIBRE_DOWNLOAD_URL: Record<string, string> = {
   'zh-cn': 'https://calibre-ebook.com/zh_CN/download',
@@ -230,41 +231,168 @@ export class KoodoSyncSettingTab extends PluginSettingTab {
         });
       });
 
-    const presetStatus = containerEl.createDiv({ cls: 'koodo-setting-status' });
-    const presetSetting = new Setting(containerEl)
-      .setName(t('settings.presetsJson.name'))
-      .setDesc(t('settings.presetsJson.desc'))
-      .addTextArea((ta) => {
-        ta.setValue(JSON.stringify(s.tagPresets, null, 2));
-        ta.inputEl.rows = 12;
-        ta.inputEl.spellcheck = false;
-        ta.inputEl.addClass('koodo-presets-json');
-        ta.onChange(async (v) => {
-          const parsed = parseTagPresets(v);
-          if (!parsed) {
-            presetStatus.setText(t('settings.presetsJson.invalid'));
-            presetStatus.addClass('mod-warning');
-            return;
-          }
-          presetStatus.setText('');
-          presetStatus.removeClass('mod-warning');
-          s.tagPresets = parsed;
-          if (!s.tagPreset || !parsed[s.tagPreset]) s.tagPreset = Object.keys(parsed)[0];
-          await plugin.saveSettings();
-        });
-      })
-      .addButton((btn) => {
-        btn.setButtonText(t('settings.presetsJson.reset')).onClick(async () => {
-          s.tagPresets = clonePresets(DEFAULT_TAG_PRESETS);
-          if (!s.tagPresets[s.tagPreset]) s.tagPreset = 'semantic';
+    new Setting(containerEl)
+      .setName(t('settings.colorStyle.name'))
+      .setDesc(t('settings.colorStyle.desc'))
+      .addDropdown((dd) => {
+        dd.addOption('background', t('settings.style.background'));
+        dd.addOption('underline', t('settings.style.underline'));
+        dd.addOption('wavy', t('settings.style.wavy'));
+        dd.addOption('off', t('settings.style.off'));
+        dd.setValue(s.colorStyle);
+        dd.onChange(async (v) => {
+          s.colorStyle = v === 'off' || v === 'underline' || v === 'wavy' ? v : 'background';
           await plugin.saveSettings();
           this.display();
         });
       });
-    presetSetting.setClass('koodo-setting-presets');
-    // 状态提示挪到设置项下面
-    presetStatus.remove();
-    containerEl.appendChild(presetStatus);
+
+    new Setting(containerEl)
+      .setName(t('settings.markStyle.name'))
+      .setDesc(t('settings.markStyle.desc'))
+      .addDropdown((dd) => {
+        dd.addOption('background', t('settings.style.background'));
+        dd.addOption('underline', t('settings.style.underline'));
+        dd.addOption('wavy', t('settings.style.wavy'));
+        dd.setValue(s.markStyle);
+        dd.onChange(async (v) => {
+          s.markStyle = v === 'background' || v === 'wavy' ? v : 'underline';
+          await plugin.saveSettings();
+        });
+      });
+
+    // ---------------- 标签预设编辑器（最多 4 套，每套 8 个色槽）
+    const presetStatus = containerEl.createDiv({ cls: 'koodo-setting-status koodo-preset-status' });
+    const editor = containerEl.createDiv({ cls: 'koodo-preset-editor' });
+    editor.createDiv({ cls: 'koodo-preset-editor-title', text: t('settings.presetsEditor.name') });
+    editor.createDiv({ cls: 'koodo-preset-editor-desc', text: t('settings.presetsEditor.desc') });
+
+    let activePreset = s.tagPreset;
+    if (!s.tagPresets[activePreset]) activePreset = Object.keys(s.tagPresets)[0] || 'semantic';
+
+    const commitPresets = async (msg = ''): Promise<void> => {
+      s.tagPresets = clonePresets(s.tagPresets);
+      if (!s.tagPresets[s.tagPreset]) s.tagPreset = Object.keys(s.tagPresets)[0] || 'semantic';
+      presetStatus.setText(msg);
+      presetStatus.toggleClass('mod-warning', false);
+      await plugin.saveSettings();
+    };
+
+    const tabs = editor.createDiv({ cls: 'koodo-preset-tabs' });
+    for (const name of Object.keys(s.tagPresets)) {
+      const tb = tabs.createEl('button', {
+        cls: 'koodo-preset-tab' + (name === activePreset ? ' is-active' : ''),
+        text: name,
+        attr: { type: 'button', 'data-preset': name },
+      });
+      tb.addEventListener('click', () => {
+        activePreset = name;
+        this.display();
+      });
+    }
+    const addBtn = tabs.createEl('button', {
+      cls: 'koodo-preset-add',
+      text: t('settings.presetsEditor.add'),
+      attr: { type: 'button' },
+    }) as HTMLButtonElement;
+    addBtn.disabled = Object.keys(s.tagPresets).length >= MAX_TAG_PRESETS;
+    addBtn.addEventListener('click', async () => {
+      if (Object.keys(s.tagPresets).length >= MAX_TAG_PRESETS) return;
+      let n = 1;
+      while (s.tagPresets['preset' + n]) n++;
+      const newName = 'preset' + n;
+      const base: TagPreset = clonePresets({ semantic: DEFAULT_TAG_PRESETS.semantic }).semantic;
+      s.tagPresets[newName] = clonePresets({ [newName]: base })[newName];
+      activePreset = newName;
+      await commitPresets(t('settings.presetsEditor.added', { name: newName }));
+      this.display();
+    });
+    const delBtn = tabs.createEl('button', {
+      cls: 'koodo-preset-del',
+      text: t('settings.presetsEditor.remove'),
+      attr: { type: 'button' },
+    }) as HTMLButtonElement;
+    const namesAll = Object.keys(s.tagPresets);
+    delBtn.disabled = namesAll.length <= 1;
+    delBtn.addEventListener('click', async () => {
+      const names = Object.keys(s.tagPresets);
+      if (names.length <= 1 || !s.tagPresets[activePreset]) return;
+      delete s.tagPresets[activePreset];
+      if (s.tagPreset === activePreset) s.tagPreset = Object.keys(s.tagPresets)[0];
+      activePreset = s.tagPreset;
+      await commitPresets(t('settings.presetsEditor.removed', { name: activePreset }));
+      this.display();
+    });
+    const resetBtn = tabs.createEl('button', {
+      cls: 'koodo-preset-reset',
+      text: t('settings.presetsEditor.reset'),
+      attr: { type: 'button' },
+    });
+    resetBtn.addEventListener('click', async () => {
+      s.tagPresets = clonePresets(DEFAULT_TAG_PRESETS);
+      s.tagPreset = 'semantic';
+      s.colorStyle = 'background';
+      s.markStyle = 'underline';
+      activePreset = 'semantic';
+      await commitPresets(t('settings.presetsEditor.resetDone'));
+      this.display();
+    });
+
+    const activeMap: TagPreset = s.tagPresets[activePreset] || clonePresets({ semantic: DEFAULT_TAG_PRESETS.semantic }).semantic;
+    if (!s.tagPresets[activePreset]) s.tagPresets[activePreset] = activeMap;
+    const groups: Array<{ key: string; slots: TagSlotKey[] }> = [
+      { key: 'background', slots: ['bgRed', 'bgYellow', 'bgGreen', 'bgBlue'] },
+      { key: 'line', slots: ['lineRed', 'lineOrange', 'lineGreen', 'lineBlue'] },
+    ];
+    const slotLabelKey: Record<TagSlotKey, string> = {
+      bgRed: 'settings.slot.bgRed',
+      bgYellow: 'settings.slot.bgYellow',
+      bgGreen: 'settings.slot.bgGreen',
+      bgBlue: 'settings.slot.bgBlue',
+      lineRed: 'settings.slot.lineRed',
+      lineOrange: 'settings.slot.lineOrange',
+      lineGreen: 'settings.slot.lineGreen',
+      lineBlue: 'settings.slot.lineBlue',
+    };
+    for (const g of groups) {
+      editor.createDiv({ cls: 'koodo-preset-group-title', text: t(g.key === 'background' ? 'settings.presetsEditor.groupBg' : 'settings.presetsEditor.groupLine') });
+      for (const slot of ALL_SLOTS.filter((x) => (g.slots as string[]).includes(x))) {
+        const row = editor.createDiv({ cls: 'koodo-preset-row', attr: { 'data-slot': slot } });
+        row.createSpan({ cls: 'koodo-preset-slot-name', text: t(slotLabelKey[slot] as any) });
+        const colorInput = row.createEl('input', {
+          cls: 'koodo-preset-color',
+          attr: { type: 'color', 'aria-label': t(slotLabelKey[slot] as any) },
+        }) as HTMLInputElement;
+        colorInput.value = activeMap[slot].color;
+        const labelInput = row.createEl('input', {
+          cls: 'koodo-preset-label',
+          attr: { type: 'text', placeholder: t('settings.presetsEditor.labelPlaceholder') },
+        }) as HTMLInputElement;
+        labelInput.value = activeMap[slot].label;
+        const sw = row.createSpan({ cls: 'koodo-preset-swatch' });
+        sw.setAttr('style', `--koodo-swatch:${activeMap[slot].color}`);
+        colorInput.addEventListener('input', async () => {
+          const hex = String(colorInput.value || '').toUpperCase();
+          if (!/^#[0-9A-F]{6}$/.test(hex)) return;
+          s.tagPresets[activePreset][slot].color = hex;
+          sw.setAttr('style', `--koodo-swatch:${hex}`);
+          await plugin.saveSettings();
+        });
+        labelInput.addEventListener('change', async () => {
+          const label = String(labelInput.value || '').trim();
+          if (label && !/^[A-Za-z0-9_/-]+$/.test(label)) {
+            presetStatus.setText(t('settings.presetsEditor.invalidLabel'));
+            presetStatus.addClass('mod-warning');
+            labelInput.addClass('mod-warning');
+            return;
+          }
+          labelInput.removeClass('mod-warning');
+          s.tagPresets[activePreset][slot].label = label;
+          await commitPresets('');
+        });
+      }
+    }
+    editor.appendChild(presetStatus);
 
     // ------------------------------------------------------------ 同步（本阶段只保存设置）
     new Setting(containerEl).setName(t('settings.sync.heading')).setHeading();

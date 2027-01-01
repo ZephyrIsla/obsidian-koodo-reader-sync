@@ -76,12 +76,20 @@ def merge_config(base_path=None, overrides=None):
                     if k in ("book_overrides",):
                         cfg[k] = v
                     elif k == "tag_presets":
-                        for pname, pm in v.items():
-                            if not isinstance(pm, dict):
-                                continue
-                            base = dict(cfg[k].get(pname) or {})
-                            base.update(pm)
-                            cfg[k][pname] = base
+                        sample = next((x for x in v.values() if isinstance(x, dict)), {})
+                        if sample and all(sk in K.TAG_SLOT_KEYS for sk in sample.keys()):
+                            # 新版 8 色槽结构：插件发来的是完整设置，整体替换
+                            np = K.normalize_tag_presets(v)
+                            if np:
+                                cfg[k] = np
+                        else:
+                            merged = json.loads(json.dumps(cfg[k], ensure_ascii=False))
+                            for pname, pm in v.items():
+                                if isinstance(pm, dict):
+                                    merged[pname] = pm
+                            np = K.normalize_tag_presets(merged)
+                            if np:
+                                cfg[k] = np
                     else:
                         cfg[k].update(v)
                 else:
@@ -1108,12 +1116,8 @@ def cmd_job(args, cfg):
     cfg["vault"] = vault
     K.ensure_template(cfg)
 
+    # 标签染色 CSS 现在由插进件代码自己生成注入（不再写库内 CSS 片段）
     css_status = "skip"
-    if not dry:
-        try:
-            css_status = K.sync_css(cfg)
-        except Exception:
-            css_status = "error"
 
     by_book = defaultdict(list)
     for r in recs_all:
@@ -1181,14 +1185,21 @@ def cmd_job(args, cfg):
             planned_names = {n.file for n in picked}
             same_map, next_map = K.file_neighbors(picked)
 
-            preset = ((cfg2.get("book_overrides") or {}).get(bname) or {}).get("tag_preset") or cfg2.get("tag_preset")
+            # 每本书的标签预设：state.books[bookKey].tagPreset（空=跟随全局默认）优先；
+            # 兼容旧 book_overrides（按书名）
+            st_book = st_books.get(bk) or {}
+            presets_avail = cfg2.get("tag_presets") or {}
+            book_preset = str(st_book.get("tagPreset") or "").strip()
+            legacy_preset = str(((cfg2.get("book_overrides") or {}).get(bname) or {}).get("tag_preset") or "").strip()
+            preset = book_preset if book_preset in presets_avail else (
+                legacy_preset if legacy_preset in presets_avail else cfg2.get("tag_preset"))
+            if preset not in presets_avail:
+                preset = next(iter(presets_avail), "semantic")
             cfg_local = dict(cfg2)
             cfg_local["_preset"] = preset
             today = time.strftime(cfg2.get("date_fmt") or "%Y-%m-%d")
             booklink = K.resolve_book_link(cfg2, bk)
             # old_files 在下方清理时要用；先取出来
-
-            st_book = st_books.get(bk) or {}
             old_files = dict(st_book.get("files") or {})
             new_files = {}
             key_file = {}
@@ -1406,6 +1417,7 @@ def cmd_job(args, cfg):
                     "importedAt": time.strftime("%Y-%m-%d %H:%M:%S"),
                     "plan": plan,
                     "forceOverwrite": bool(st_book.get("forceOverwrite")),
+                    "tagPreset": str(st_book.get("tagPreset") or ""),
                 }
         except Exception as e:
             res["status"] = "error"

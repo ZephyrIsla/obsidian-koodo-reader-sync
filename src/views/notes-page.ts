@@ -6,6 +6,7 @@ import type { TocResponse } from '../sync';
 import { visibleBooks, type ShelfCatalog } from '../shelf/data';
 import { tocLabel } from '../toc-label';
 import { createSearchBox } from '../ui/search-box';
+import { presetEntries, semanticColorFor, semanticLabelFor, type TagPreset } from '../tag-presets';
 import {
   addMissingChapters,
   buildChapterMap,
@@ -21,8 +22,6 @@ import {
   bookFilterList,
   filterNotes,
   formatNoteTime,
-  presetEntries,
-  semanticTagOf,
   type NoteItem,
   type NoteKind,
   type NoteSortOrder,
@@ -93,6 +92,8 @@ export class NotesPage {
   private chapterPanelScroll = 0;
   private bookPanelScroll = 0;
   private stickyParentEl: HTMLElement | null = null;
+  /** 每本书的标签预设覆盖（每次 renderBody 读一次 state；空/缺省=跟随全局） */
+  private bookPresetOverrides: Record<string, string> = {};
 
   // 分页状态
   private baseFiltered: NoteItem[] = [];
@@ -117,10 +118,50 @@ export class NotesPage {
     return this.plugin.t(key, params);
   }
 
-  private presetMap(): Record<string, string> {
+  /** 某本书生效的标签预设：state.books[key].tagPreset 优先（非空且存在），否则跟随全局默认 */
+  private bookPreset(bookKey: string): TagPreset | undefined {
     const s = this.plugin.settings;
     const all = s.tagPresets || {};
-    return all[s.tagPreset] || all[Object.keys(all)[0]] || {};
+    const ov = bookKey ? this.bookPresetOverrides[bookKey] || '' : '';
+    const name = ov && all[ov] ? ov : s.tagPreset;
+    return all[name] || all[Object.keys(all)[0]];
+  }
+
+  /** 这条标注的语义标签（字体颜色通道）：按所属书的预设 + 设置里的字体颜色样式 */
+  private semanticForNote(n: NoteItem): string {
+    return semanticLabelFor(this.bookPreset(n.bookKey), n.style, n.color, this.plugin.settings.colorStyle);
+  }
+
+  private semanticColorForNote(n: NoteItem): string {
+    return semanticColorFor(this.bookPreset(n.bookKey), n.style, n.color, this.plugin.settings.colorStyle);
+  }
+
+  /** 语义标签筛选 chips：当前范围（选中的书 / 全部书）里各书生效预设用到的标签并集（按红黄绿蓝/红橙绿蓝顺序） */
+  private semanticEntriesForCurrent(): Array<{ color: string; label: string }> {
+    const s = this.plugin.settings;
+    if (s.colorStyle === 'off') return [];
+    const data = this.data;
+    const keys: string[] = [];
+    if (this.bookKey) keys.push(this.bookKey);
+    else if (data) {
+      const seenB = new Set<string>();
+      for (const n of data.notes) {
+        if (n.kind !== this.kind) continue;
+        if (seenB.has(n.bookKey)) continue;
+        seenB.add(n.bookKey);
+        keys.push(n.bookKey);
+      }
+    }
+    const out: Array<{ color: string; label: string }> = [];
+    const seen = new Set<string>();
+    for (const bk of keys) {
+      for (const ent of presetEntries(this.bookPreset(bk), s.colorStyle)) {
+        if (seen.has(ent.label)) continue;
+        seen.add(ent.label);
+        out.push(ent);
+      }
+    }
+    return out;
   }
 
   // ------------------------------------------------------------ 生命周期
@@ -294,26 +335,28 @@ export class NotesPage {
     // 交互同 Obsidian 标签面板：点一次包含，再点排除，第三次清除
     const tagBar = bar.createDiv({ cls: 'koodo-notes-tagbar' });
     const tagRows = tagBar.createDiv({ cls: 'koodo-tag-rows' });
-    const presetMap = this.presetMap();
+    const semEntries = this.semanticEntriesForCurrent();
 
-    const g1 = tagRows.createDiv({ cls: 'koodo-tag-group koodo-tag-group-1' });
-    g1.createSpan({ cls: 'koodo-tag-group-label', text: this.t('notes.tags1') });
-    g1.createSpan({ cls: 'koodo-tag-sep', text: '|' });
-    for (const ent of presetEntries(presetMap)) {
-      const chip = g1.createEl('button', {
-        cls: 'koodo-tag-chip is-semantic',
-        text: ent.label,
-        attr: { type: 'button', 'data-tag': ent.label, 'data-state': 'none' },
-      });
-      chip.setAttr('style', `--koodo-note-color:${ent.color}`);
-      this.setChipState(chip, this.semanticStates.get(ent.label) || 'none');
-      chip.addEventListener('click', () => {
-        const next = this.cycleChipState(chip, this.semanticStates, ent.label);
-        void next;
-        this.pageCount = 1;
-        this.renderBody();
-        this.updateClearButtons();
-      });
+    if (semEntries.length) {
+      const g1 = tagRows.createDiv({ cls: 'koodo-tag-group koodo-tag-group-1' });
+      g1.createSpan({ cls: 'koodo-tag-group-label', text: this.t('notes.tags1') });
+      g1.createSpan({ cls: 'koodo-tag-sep', text: '|' });
+      for (const ent of semEntries) {
+        const chip = g1.createEl('button', {
+          cls: 'koodo-tag-chip is-semantic',
+          text: ent.label,
+          attr: { type: 'button', 'data-tag': ent.label, 'data-state': 'none' },
+        });
+        chip.setAttr('style', `--koodo-note-color:${ent.color}`);
+        this.setChipState(chip, this.semanticStates.get(ent.label) || 'none');
+        chip.addEventListener('click', () => {
+          const next = this.cycleChipState(chip, this.semanticStates, ent.label);
+          void next;
+          this.pageCount = 1;
+          this.renderBody();
+          this.updateClearButtons();
+        });
+      }
     }
 
     const g2 = tagRows.createDiv({ cls: 'koodo-tag-group koodo-tag-group-2' });
@@ -437,7 +480,7 @@ export class NotesPage {
       semanticExclude: sem.exc,
       koodoInclude: koo.inc,
       koodoExclude: koo.exc,
-      presetMap: this.presetMap(),
+      semanticOf: (n) => this.semanticForNote(n),
       order: this.order,
     });
     if (!this.chapterSelected.size || !this.bookKey) {
@@ -592,6 +635,7 @@ export class NotesPage {
     this.bookPanelScroll = Number(prevBook?.scrollTop) || 0;
     this.chapterPanelScroll = Number(prevChapter?.scrollTop) || 0;
 
+    this.bookPresetOverrides = this.plugin.bookTagPresets();
     wrap.empty();
     this.scrollEl = null;
     this.gridEl = null;
@@ -1031,13 +1075,13 @@ export class NotesPage {
   }
 
   private buildCard(n: NoteItem): HTMLElement {
-    const presetMap = this.presetMap();
-    const sem = semanticTagOf(n, presetMap);
+    const sem = this.semanticForNote(n);
+    const semColor = this.semanticColorForNote(n);
     const card = createDiv({
       cls: 'koodo-note-card is-' + n.kind + (sem ? ' is-colored' : ''),
       attr: { 'data-key': n.key, 'data-book': n.bookKey },
     });
-    if (sem && n.color) card.setAttr('style', `--koodo-note-color:${n.color}`);
+    if (sem && semColor) card.setAttr('style', `--koodo-note-color:${semColor}`);
 
     card.createDiv({ cls: 'koodo-note-card-time', text: formatNoteTime(n.timestamp) });
 
@@ -1053,7 +1097,7 @@ export class NotesPage {
       const badges = card.createDiv({ cls: 'koodo-note-badges' });
       if (sem) {
         const b = badges.createSpan({ cls: 'koodo-note-tag is-semantic', text: sem });
-        if (n.color) b.setAttr('style', `--koodo-note-color:${n.color}`);
+        if (semColor) b.setAttr('style', `--koodo-note-color:${semColor}`);
       }
       for (const tag of n.tags) {
         badges.createSpan({ cls: 'koodo-note-tag is-koodo', text: tag });

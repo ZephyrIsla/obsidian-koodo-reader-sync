@@ -11,6 +11,7 @@ import { formatLocalTime, normalizeCatalog, parseUpTarget, type ShelfCatalog } f
 import { normalizeNotesResponse, type NotesData } from './notes/data';
 import { buildJob, collectErrors, normalizePlan, type BookPlan, type JobReport, type SyncBookRef, type TocResponse } from './sync';
 import { ShelfView, VIEW_TYPE_SHELF } from './views/shelf-view';
+import { applyTagCss, removeTagCss } from './tag-css';
 
 export interface TestResult {
   ok: boolean;
@@ -89,6 +90,10 @@ export default class KoodoSyncPlugin extends Plugin {
     // 自动释放模板到 <vault>/Koodo Reader Sync/template.md（不覆盖用户已改的）
     ensureTemplate(this.vaultPath);
 
+    // 标签染色 CSS 由插件自己注入（字体颜色立即生效；不再需要库里的 CSS 片段）
+    this.refreshTagCss();
+    this.cleanupLegacySnippet();
+
     this.registerView(VIEW_TYPE_SHELF, (leaf: WorkspaceLeaf) => new ShelfView(leaf, this));
 
     this.addRibbonIcon('book-open', this.t('cmd.openShelf'), () => {
@@ -116,6 +121,37 @@ export default class KoodoSyncPlugin extends Plugin {
     if (this.autoTimer !== null) {
       clearInterval(this.autoTimer);
       this.autoTimer = null;
+    }
+    removeTagCss();
+  }
+
+  /** 按当前标签预设置换插件内的标签染色 CSS（返回生成的 CSS 文本，测试用） */
+  refreshTagCss(): string {
+    return applyTagCss(this.settings.tagPresets);
+  }
+
+  /** 清理旧版 koodo2ob 写到库里的独立 CSS 片段（仅当是我们生成过的，含 AUTO-TAGS 标记） */
+  cleanupLegacySnippet(): void {
+    try {
+      if (!this.vaultPath) return;
+      const rel = '.obsidian/snippets/koodo-高亮.css';
+      const fp = path.join(this.vaultPath, ...rel.split('/'));
+      if (!fs.existsSync(fp)) return;
+      const txt = fs.readFileSync(fp, 'utf8');
+      if (!txt.includes('AUTO-TAGS:BEGIN')) return;
+      fs.unlinkSync(fp);
+      const appJsonPath = path.join(this.vaultPath, '.obsidian', 'appearance.json');
+      if (fs.existsSync(appJsonPath)) {
+        const j = JSON.parse(fs.readFileSync(appJsonPath, 'utf8') || '{}');
+        if (Array.isArray(j.enabledCssSnippets) && j.enabledCssSnippets.includes('koodo-高亮')) {
+          j.enabledCssSnippets = j.enabledCssSnippets.filter((x: string) => x !== 'koodo-高亮');
+          fs.writeFileSync(appJsonPath, JSON.stringify(j, null, 2), 'utf8');
+        }
+      }
+      const cc: any = (this.app as any).customCss;
+      if (cc && typeof cc.requestLoadSnippets === 'function') cc.requestLoadSnippets();
+    } catch (e) {
+      console.error('[koodo-sync] cleanup legacy snippet failed:', e);
     }
   }
 
@@ -154,6 +190,7 @@ export default class KoodoSyncPlugin extends Plugin {
   async saveSettings(): Promise<void> {
     await this.saveData(this.settings);
     this.scheduleAutoSync();
+    this.refreshTagCss();
   }
 
   describeError(e: unknown): string {
@@ -359,6 +396,50 @@ export default class KoodoSyncPlugin extends Plugin {
     } catch (e) {
       console.error('[koodo-sync] save force overwrite failed:', e);
     }
+  }
+
+  /** 每本书的标签预设映射（state.books[key].tagPreset）；笔记面板批量渲染时一次读取 */
+  bookTagPresets(): Record<string, string> {
+    try {
+      const st = this.readState();
+      const out: Record<string, string> = {};
+      for (const [k, b] of Object.entries(st?.books || {}) as Array<[string, any]>) {
+        const p = String(b?.tagPreset || '').trim();
+        if (p) out[k] = p;
+      }
+      return out;
+    } catch (e) {
+      return {};
+    }
+  }
+
+  /** 每本书的标签预设（state.books[key].tagPreset；空串 = 跟随全局默认） */
+  bookTagPreset(key: string): string {
+    try {
+      const st = this.readState();
+      return String(st?.books?.[key]?.tagPreset || '');
+    } catch (e) {
+      return '';
+    }
+  }
+
+  setBookTagPreset(key: string, preset: string): string {
+    const name = String(preset || '').trim();
+    const val = name && this.settings.tagPresets[name] ? name : '';
+    const st: any = this.readState();
+    if (!st.books || typeof st.books !== 'object') st.books = {};
+    const prev = st.books[key] && typeof st.books[key] === 'object' ? st.books[key] : {};
+    st.books[key] = { ...prev, tagPreset: val };
+    const p = this.statePath();
+    try {
+      fs.mkdirSync(path.dirname(p), { recursive: true });
+      const tmp = p + '.tmp';
+      fs.writeFileSync(tmp, JSON.stringify(st, null, 1), 'utf8');
+      fs.renameSync(tmp, p);
+    } catch (e) {
+      console.error('[koodo-sync] save tag preset failed:', e);
+    }
+    return val;
   }
 
   /** 调桥接 --job，把给定书按当前设置（默认颗粒度、outDir）同步进库 */

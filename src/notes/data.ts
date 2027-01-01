@@ -39,18 +39,13 @@ export interface NotesFilter {
   /** Koodo 标签里被选为“包含 / 排除”的标签名 */
   koodoInclude: string[];
   koodoExclude: string[];
-  /** 当前标签预设：高亮颜色 hex（大写）→ 标签名 */
-  presetMap: Record<string, string>;
+  /** 语义标签解析器（按书生效预设 + 字体颜色样式映射 + 当前设置）；空/未传 = 没有语义标签 */
+  semanticOf?: (note: NoteItem) => string;
   order: NoteSortOrder;
 }
 
 /** Koodo 背景高亮四色：红、黄、绿、蓝（顺序用于语义标签展示与卡片） */
 export const KOODO_BG_COLORS = ['#F3C9C9', '#FEF3CD', '#CEFACD', '#CDE9FA'];
-
-export interface PresetEntry {
-  color: string;
-  label: string;
-}
 
 export interface NoteBookEntry {
   key: string;
@@ -135,45 +130,6 @@ export function normalizeNotesResponse(raw: any): NotesData {
   return { notes, koodoTags };
 }
 
-/**
- * 当前标签预设的颜色 → 标签名，按红 / 黄 / 绿 / 蓝顺序排列（用户自定义的其它颜色补在后面）。
- * 标签名完全来自用户设置，不写死。
- */
-export function presetEntries(presetMap: Record<string, string>): PresetEntry[] {
-  const map: Record<string, string> = {};
-  for (const [k, v] of Object.entries(presetMap || {})) {
-    const label = typeof v === 'string' ? v.trim() : '';
-    if (label) map[String(k).toUpperCase()] = label;
-  }
-  const out: PresetEntry[] = [];
-  const seenColor = new Set<string>();
-  const seenLabel = new Set<string>();
-  for (const c of KOODO_BG_COLORS) {
-    const label = map[c];
-    if (label && !seenLabel.has(label)) {
-      out.push({ color: c, label });
-      seenColor.add(c);
-      seenLabel.add(label);
-    }
-  }
-  for (const [c, label] of Object.entries(map)) {
-    if (seenColor.has(c) || seenLabel.has(label)) continue;
-    out.push({ color: c, label });
-    seenColor.add(c);
-    seenLabel.add(label);
-  }
-  return out;
-}
-
-/** 当前标签预设里会用到的全部语义标签（红黄绿蓝顺序，去重） */
-export function presetTagList(presetMap: Record<string, string>): string[] {
-  return presetEntries(presetMap).map((e) => e.label);
-}
-
-export function semanticTagOf(note: NoteItem, presetMap: Record<string, string>): string {
-  return (presetMap && presetMap[note.color]) || '';
-}
-
 /** 某本书 / 某个 kind 的条目数（未应用搜索、标签过滤） */
 export function notesBookCounts(notes: NoteItem[], kind: NoteKind): Map<string, number> {
   const map = new Map<string, number>();
@@ -237,7 +193,7 @@ export function filterNotes(notes: NoteItem[], f: NotesFilter): NoteItem[] {
   for (const n of notes) {
     if (n.kind !== f.kind) continue;
     if (f.bookKey && n.bookKey !== f.bookKey) continue;
-    const sem = semanticTagOf(n, f.presetMap);
+    const sem = f.semanticOf ? f.semanticOf(n) : '';
     if (semExc.size && semExc.has(sem)) continue;
     if (semInc.size && !semInc.has(sem)) continue;
     if (kooExc.size && n.tags.some((t) => kooExc.has(t))) continue;

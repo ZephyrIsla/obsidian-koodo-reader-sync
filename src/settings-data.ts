@@ -2,23 +2,21 @@ import * as fs from 'fs';
 import * as path from 'path';
 import type { LanguageSetting } from './i18n';
 
-/** 标签预设：预设名 → { 高亮底色 hex → 末尾标签 } */
-export type TagPresets = Record<string, Record<string, string>>;
+import {
+  DEFAULT_TAG_PRESETS,
+  MAX_TAG_PRESETS,
+  clonePresets,
+  normalizeTagPresets,
+  parseTagPresets,
+  type TagPreset,
+  type TagPresets,
+} from './tag-presets';
 
-export const DEFAULT_TAG_PRESETS: TagPresets = {
-  semantic: {
-    '#FEF3CD': 'Reasoning',
-    '#CDE9FA': 'Concept',
-    '#CEFACD': 'Example',
-    '#F3C9C9': 'Claim',
-  },
-  color: {
-    '#FEF3CD': 'c/yellow',
-    '#CDE9FA': 'c/blue',
-    '#CEFACD': 'c/green',
-    '#F3C9C9': 'c/red',
-  },
-};
+export { DEFAULT_TAG_PRESETS, MAX_TAG_PRESETS, clonePresets, parseTagPresets, normalizeTagPresets };
+export type { TagPreset, TagPresets };
+
+export type ColorStyleSetting = 'background' | 'underline' | 'wavy' | 'off';
+export type MarkStyleSetting = 'background' | 'underline' | 'wavy';
 
 export type ShelfViewMode = 'cover' | 'card' | 'list';
 export type ShelfSortKey = 'progress' | 'recent' | 'name';
@@ -56,6 +54,10 @@ export interface KoodoSyncSettings {
   trashMode: TrashMode;
   tagPreset: string;
   tagPresets: TagPresets;
+  /** 哪种 Koodo 样式映射为字体颜色（语义标签 + 文字色 + 卡片色）；'off' = 关闭 */
+  colorStyle: ColorStyleSetting;
+  /** 哪种 Koodo 样式映射为 Obsidian 原生高亮（二次标注）；不能关闭 */
+  markStyle: MarkStyleSetting;
   autoSync: boolean;
   syncIntervalValue: number;
   syncIntervalUnit: 'min' | 'h';
@@ -87,6 +89,8 @@ export const DEFAULT_SETTINGS: KoodoSyncSettings = {
   trashMode: 'recycle',
   tagPreset: 'semantic',
   tagPresets: DEFAULT_TAG_PRESETS,
+  colorStyle: 'background',
+  markStyle: 'underline',
   autoSync: false,
   syncIntervalValue: 30,
   syncIntervalUnit: 'min',
@@ -97,48 +101,11 @@ export const DEFAULT_SETTINGS: KoodoSyncSettings = {
   indexPage: '',
 };
 
-export function clonePresets(p: TagPresets): TagPresets {
-  const out: TagPresets = {};
-  for (const [name, map] of Object.entries(p || {})) {
-    out[name] = { ...(map || {}) };
-  }
-  return out;
-}
-
-/**
- * 解析设置页里「标签预设（进阶 JSON）」的文本。
- * 结构必须是 预设名 → { "#RRGGBB": "标签" }；任何一项不合法都返回 null（整体不保存）。
- */
-export function parseTagPresets(text: string): TagPresets | null {
-  let raw: unknown;
-  try {
-    raw = JSON.parse(text);
-  } catch (e) {
-    return null;
-  }
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
-  const out: TagPresets = {};
-  for (const [name, map] of Object.entries(raw as Record<string, unknown>)) {
-    const pname = String(name).trim();
-    if (!pname || !map || typeof map !== 'object' || Array.isArray(map)) return null;
-    const m: Record<string, string> = {};
-    for (const [color, label] of Object.entries(map as Record<string, unknown>)) {
-      if (typeof label !== 'string' || !label.trim()) return null;
-      const hex = String(color).trim().toUpperCase();
-      if (!/^#[0-9A-F]{6}$/.test(hex)) return null;
-      m[hex] = label.trim();
-    }
-    if (!Object.keys(m).length) return null;
-    out[pname] = m;
-  }
-  return Object.keys(out).length ? out : null;
-}
-
 /** 把 data.json 里的原始值收敛成合法设置（缺字段、坏字段都回退默认）。 */
 export function normalizeSettings(raw: any): KoodoSyncSettings {
   const r = raw && typeof raw === 'object' ? raw : {};
   const presets = typeof r.tagPresets === 'object' && r.tagPresets
-    ? parseTagPresets(JSON.stringify(r.tagPresets)) || clonePresets(DEFAULT_TAG_PRESETS)
+    ? normalizeTagPresets(r.tagPresets, MAX_TAG_PRESETS) || clonePresets(DEFAULT_TAG_PRESETS)
     : clonePresets(DEFAULT_TAG_PRESETS);
   let preset = typeof r.tagPreset === 'string' ? r.tagPreset : DEFAULT_SETTINGS.tagPreset;
   if (!presets[preset]) preset = Object.keys(presets)[0] || 'semantic';
@@ -175,6 +142,12 @@ export function normalizeSettings(raw: any): KoodoSyncSettings {
     trashMode: r.trashMode === 'vault' ? 'vault' : 'recycle',
     tagPreset: preset,
     tagPresets: presets,
+    colorStyle:
+      r.colorStyle === 'off' || r.colorStyle === 'underline' || r.colorStyle === 'wavy'
+        ? r.colorStyle
+        : 'background',
+    markStyle:
+      r.markStyle === 'background' || r.markStyle === 'wavy' ? r.markStyle : 'underline',
     autoSync: !!r.autoSync,
     syncIntervalValue: interval,
     syncIntervalUnit: r.syncIntervalUnit === 'h' ? 'h' : 'min',

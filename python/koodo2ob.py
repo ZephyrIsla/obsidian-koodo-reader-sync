@@ -44,6 +44,180 @@ from urllib.parse import unquote
 from collections import defaultdict
 from html.parser import HTMLParser
 
+# ---------------------------------------------------------------- 标签预设 / 样式映射
+
+TAG_SLOT_KEYS = ["bgRed", "bgYellow", "bgGreen", "bgBlue", "lineRed", "lineOrange", "lineGreen", "lineBlue"]
+BG_SLOTS = TAG_SLOT_KEYS[:4]
+LINE_SLOTS = TAG_SLOT_KEYS[4:]
+MAX_TAG_PRESETS = 4
+DEFAULT_SLOT_COLORS = {
+    "bgRed": "#F3C9C9", "bgYellow": "#FEF3CD", "bgGreen": "#CEFACD", "bgBlue": "#CDE9FA",
+    # 线条系（下划线/波浪线）做字体颜色时用同色系柔和版，保证可读性
+    "lineRed": "#C0392B", "lineOrange": "#B9770E", "lineGreen": "#1E8449", "lineBlue": "#2471A3",
+}
+DEFAULT_TAG_PRESETS = {
+    "semantic": {
+        "bgRed": {"color": "#F3C9C9", "label": "Claim"},
+        "bgYellow": {"color": "#FEF3CD", "label": "Reasoning"},
+        "bgGreen": {"color": "#CEFACD", "label": "Example"},
+        "bgBlue": {"color": "#CDE9FA", "label": "Concept"},
+        "lineRed": {"color": "#C0392B", "label": "Claim"},
+        "lineOrange": {"color": "#B9770E", "label": "Reasoning"},
+        "lineGreen": {"color": "#1E8449", "label": "Example"},
+        "lineBlue": {"color": "#2471A3", "label": "Concept"},
+    },
+    "color": {
+        "bgRed": {"color": "#F3C9C9", "label": "c/r"},
+        "bgYellow": {"color": "#FEF3CD", "label": "c/y"},
+        "bgGreen": {"color": "#CEFACD", "label": "c/g"},
+        "bgBlue": {"color": "#CDE9FA", "label": "c/b"},
+        "lineRed": {"color": "#C0392B", "label": "c/r"},
+        "lineOrange": {"color": "#B9770E", "label": "c/y"},
+        "lineGreen": {"color": "#1E8449", "label": "c/g"},
+        "lineBlue": {"color": "#2471A3", "label": "c/b"},
+    },
+}
+_BG_HEX_TO_SLOT = {"#F3C9C9": "bgRed", "#FEF3CD": "bgYellow", "#FBFACC": "bgYellow",
+                   "#CEFACD": "bgGreen", "#CDE9FA": "bgBlue"}
+_LINE_HEX_TO_SLOT = {"#FF0000": "lineRed", "#FF9900": "lineOrange", "#2EFF2E": "lineGreen",
+                     "#60A5FA": "lineBlue", "#0000FF": "lineBlue", "#000080": "lineBlue"}
+_HEX_RE = re.compile(r"^#[0-9A-Fa-f]{6}$")
+_LABEL_RE = re.compile(r"^[A-Za-z0-9_/-]*$")
+
+
+def _norm_hex(v, fallback):
+    s = str(v or "").strip().upper()
+    return s if _HEX_RE.match(s) else fallback
+
+
+def _default_preset(name):
+    base = DEFAULT_TAG_PRESETS.get(name) or DEFAULT_TAG_PRESETS["semantic"]
+    return {k: dict(base[k]) for k in TAG_SLOT_KEYS}
+
+
+def _hex_rgb(h):
+    s = str(h or "").lstrip("#")
+    if len(s) == 3:
+        s = "".join(c * 2 for c in s)
+    if not re.match(r"^[0-9A-Fa-f]{6}$", s):
+        return (128, 128, 128)
+    return (int(s[0:2], 16), int(s[2:4], 16), int(s[4:6], 16))
+
+
+def _nearest_slot(style, hexv):
+    st = _norm_style(style)
+    table = _BG_HEX_TO_SLOT if st == "background" else _LINE_HEX_TO_SLOT
+    hx = str(hexv or "").upper()
+    if hx in table:
+        return table[hx]
+    slots = BG_SLOTS if st == "background" else LINE_SLOTS
+    ref = {"background": {"bgRed": "#F3C9C9", "bgYellow": "#FEF3CD", "bgGreen": "#CEFACD", "bgBlue": "#CDE9FA"},
+           "line": {"lineRed": "#FF0000", "lineOrange": "#FF9900", "lineGreen": "#2EFF2E", "lineBlue": "#60A5FA"}}[
+        "background" if st == "background" else "line"]
+    r, g, b = _hex_rgb(hx)
+    best, bd = slots[0], None
+    for sl in slots:
+        r2, g2, b2 = _hex_rgb(ref[sl])
+        d = (r - r2) ** 2 + (g - g2) ** 2 + (b - b2) ** 2
+        if bd is None or d < bd:
+            bd, best = d, sl
+    return best
+
+
+def _norm_style(style):
+    s = str(style or "").strip().lower()
+    return s if s in ("background", "underline", "wavy", "strikethrough") else "background"
+
+
+def slot_key_for(style, color):
+    return _nearest_slot(style, color)
+
+
+def normalize_preset(name, raw):
+    """把旧版 {hex: label} 或新版 {slot: {color,label}} 统一成 8 色槽结构；非法返回 None"""
+    if not isinstance(raw, dict) or not raw:
+        return None
+    base = _default_preset(name)
+    keys = list(raw.keys())
+    if all(k in TAG_SLOT_KEYS for k in keys):
+        out = {}
+        for k in TAG_SLOT_KEYS:
+            sl = raw.get(k) if isinstance(raw.get(k), dict) else {}
+            label = str(sl.get("label") or "").strip()
+            if label and not _LABEL_RE.match(label):
+                return None
+            out[k] = {"color": _norm_hex(sl.get("color"), DEFAULT_SLOT_COLORS[k]),
+                      "label": label if "label" in sl else base[k]["label"]}
+        return out
+    # 旧版 {hex: label}
+    old_color_labels = {"c/yellow": "c/y", "c/blue": "c/b", "c/green": "c/g", "c/red": "c/r", "c/pink": "c/r"}
+    entries = []
+    for k, v in raw.items():
+        if not isinstance(v, str):
+            return None
+        hx = str(k).strip().upper()
+        if not _HEX_RE.match(hx):
+            return None
+        label = v.strip()
+        if name == "color" and label in old_color_labels:
+            label = old_color_labels[label]
+        if label and not _LABEL_RE.match(label):
+            return None
+        entries.append((hx, label))
+    out = _default_preset(name)
+    bg_labels = {}
+    for hx, label in entries:
+        if hx in _BG_HEX_TO_SLOT:
+            sl = _BG_HEX_TO_SLOT[hx]
+            out[sl] = {"color": DEFAULT_SLOT_COLORS[sl], "label": label}
+            bg_labels[sl] = label
+        elif hx in _LINE_HEX_TO_SLOT:
+            sl = _LINE_HEX_TO_SLOT[hx]
+            out[sl] = {"color": DEFAULT_SLOT_COLORS[sl], "label": label}
+        else:
+            sl = _nearest_slot("background", hx)
+            out[sl] = {"color": hx, "label": label}
+            bg_labels[sl] = label
+    if bg_labels and not any(hx in _LINE_HEX_TO_SLOT for hx, _ in entries):
+        family = {"bgRed": "lineRed", "bgYellow": "lineOrange", "bgGreen": "lineGreen", "bgBlue": "lineBlue"}
+        for bsl, lsl in family.items():
+            if bsl in bg_labels:
+                out[lsl] = {"color": DEFAULT_SLOT_COLORS[lsl], "label": bg_labels[bsl]}
+    return out
+
+
+def normalize_tag_presets(raw, max_presets=MAX_TAG_PRESETS):
+    if not isinstance(raw, dict):
+        return None
+    out = {}
+    for name in list(raw.keys())[:max_presets]:
+        pname = str(name).strip()
+        if not pname:
+            continue
+        np = normalize_preset(pname, raw[name])
+        if np is not None:
+            out[pname] = np
+    return out or None
+
+
+def semantic_tag_for(preset_map, style, color, color_style):
+    """字体颜色通道：只有 Koodo 样式命中 color_style 且色槽有标签才返回标签名"""
+    if not preset_map or not color_style or color_style == "off":
+        return ""
+    st = _norm_style(style)
+    if st == "strikethrough" or st != color_style:
+        return ""
+    slot = slot_key_for(st, color)
+    sl = preset_map.get(slot) or {}
+    return str(sl.get("label") or "").strip()
+
+
+def highlight_dot_for(style, color):
+    slot = slot_key_for(style, color)
+    return {"bgRed": "🔴", "lineRed": "🔴", "bgYellow": "🟡", "lineOrange": "🟠",
+            "bgGreen": "🟢", "lineGreen": "🟢", "bgBlue": "🔵", "lineBlue": "🔵"}.get(slot, "")
+
+
 # ---------------------------------------------------------------- 默认配置
 
 DEFAULT_CONFIG = {
@@ -99,23 +273,14 @@ DEFAULT_CONFIG = {
     # ---------------- 背景高亮色 → 末尾标签
     # 必须 ASCII（Obsidian 的 cm-tag-* 类名会抹掉非 ASCII）；斜杠可以，
     # 而且斜杠才是嵌套标签，标签面板里能收起
-    "tag_preset": "semantic",             # 默认用哪套
-    "tag_presets": {
-        "semantic": {                     # 新书：有语义分类
-            "#FEF3CD": "Reasoning",       # 黄：怎么推出来的 / 凭什么这么说
-            "#CDE9FA": "Concept",         # 蓝：值得记住的概念
-            "#CEFACD": "Example",         # 绿：举例
-            "#F3C9C9": "Claim",           # 红：主张 / 观点
-        },
-        "color": {                        # 旧书：只按颜色，不冒充语义
-            # 用斜杠是故意的：Obsidian 里 #c/yellow 是嵌套标签，
-            # 标签面板会收在 c 底下；换成 c-yellow 就变成四个平级标签。
-            "#FEF3CD": "c/yellow",
-            "#CDE9FA": "c/blue",
-            "#CEFACD": "c/green",
-            "#F3C9C9": "c/red",
-        },
-    },
+    "tag_preset": "semantic",             # 全局默认标签预设（每套管理「字体颜色」）
+    # 预设结构：每套 8 个色槽（背景红黄绿蓝 + 线条红橙绿蓝），每个槽 {color, label}；
+    # 最多 4 套。颜色可在设置里用调色板改；label 是打在高亮行末的语义标签（空=不打）
+    "tag_presets": json.loads(json.dumps(DEFAULT_TAG_PRESETS, ensure_ascii=False)),
+    # 哪种 Koodo 样式映射成 Obsidian 字体颜色（语义标签 + CSS 文字色 + 面板卡片色）；off=关闭
+    "color_style": "background",
+    # 哪种 Koodo 样式映射成 Obsidian 原生高亮（二次标注 ==…== 加彩色圆点）；不能关闭
+    "mark_style": "underline",
     # 每本书单独指定用哪套（书名 → 预设名），菜单里改，也可手写
     "book_overrides": {},
 
@@ -210,13 +375,16 @@ def load_config(script_dir):
                     if k == "book_overrides":
                         cfg[k] = v
                     elif k == "tag_presets":
-                        # 默认的几套做底，json 里新增的预设也保留（名字随便起）
-                        for pname, pm in v.items():
-                            if not isinstance(pm, dict):
-                                continue
-                            base = dict(cfg[k].get(pname) or {})
-                            base.update(pm)
-                            cfg[k][pname] = base
+                        # 新结构（8 色槽）直接整体替换；旧 hex→label 格式保留默认预设做底再迁移
+                        sample = next((x for x in v.values() if isinstance(x, dict)), {})
+                        if sample and all(sk in TAG_SLOT_KEYS for sk in sample.keys()):
+                            cfg[k] = v
+                        else:
+                            merged = json.loads(json.dumps(cfg[k], ensure_ascii=False))
+                            for pname, pm in v.items():
+                                if isinstance(pm, dict):
+                                    merged[pname] = pm
+                            cfg[k] = merged
                     else:
                         cfg[k].update(v)
                 else:
@@ -255,38 +423,10 @@ def load_config(script_dir):
         cfg["frontmatter"] = list(DEFAULT_CONFIG["frontmatter"])
         print("[i] 属性升级：在 up 后面补了 book / highlights / date")
 
-    # 书级预设名失效时回落到全局，免得静默不染色
+    # 预设规范化 / 旧格式迁移（hex→label → 8 色槽）；书级预设名失效时回落到全局
+    cfg["tag_presets"] = normalize_tag_presets(cfg.get("tag_presets")) or json.loads(
+        json.dumps(DEFAULT_TAG_PRESETS, ensure_ascii=False))
     good = set(cfg["tag_presets"])
-    # 旧配置里的 色/黄、c/yellow 这类标签，斜杠和中文在 Obsidian 的 cm-tag-* 类名里
-    # 选不中（CSS 一辈子不生效），这里一次性迁移成连字符版本
-    def _bad(t):
-        # 只把中文标签判为坏：Obsidian 的 cm-tag-* 会抹掉非 ASCII；
-        # 斜杠是合法的嵌套标签写法，不判坏。
-        return (not t) or any(ord(c) > 127 for c in t)
-
-    for pname, dmap in DEFAULT_CONFIG["tag_presets"].items():
-        cur = cfg["tag_presets"].get(pname) or {}
-        migrated = 0
-        for hexv, dv in dmap.items():
-            if hexv not in cur:
-                cur[hexv] = dv          # 缺的颜色补上默认
-            elif _bad(cur[hexv]):
-                cur[hexv] = dv          # 中文标签染不上色，换成默认
-                migrated += 1
-            # 显式填空串 = 这一色不要标签，保留用户意图
-        # 上一版短暂用过的 c-yellow 写法，改回嵌套的 c/yellow
-        if pname == "color":
-            fixed = 0
-            for hexv, val in list(cur.items()):
-                if isinstance(val, str) and re.fullmatch(r"c-(yellow|blue|green|pink)", val):
-                    cur[hexv] = "c/" + val[2:]
-                    fixed += 1
-            if fixed:
-                print(f"[i] {fixed} 个颜色标签改回嵌套写法 c/xxx（标签面板里能收起）")
-        if migrated and pname == "color":
-            if migrated:
-                print(f"[i] {migrated} 个中文颜色标签已迁移成 c/xxx（中文在 CSS 里选不中）")
-        cfg["tag_presets"][pname] = cur
     for bn, ov in list((cfg.get("book_overrides") or {}).items()):
         if not isinstance(ov, dict):
             continue
@@ -1787,17 +1927,28 @@ def mark_wrap(s, cfg):
 
 
 def wrap_highlights(text, kids, cfg):
+    """二次标注（kids）：只有样式命中 mark_style 的才包成 Obsidian 原生高亮 =={彩色圆点}文字==。
+    - 背景高亮系的 kids：红🔴 / 黄🟡 / 绿🟢 / 蓝🔵
+    - 下划线 / 波浪线系：红🔴 / 橙🟠 / 绿🟢 / 蓝🔵
+    只用原生 ==（不用 <mark>，源码保持干净），颜色由 Obsidian 的彩色高亮圆点语法决定。
+    """
+    mark_style = str(cfg.get("mark_style") or "underline").lower()
     marks = []
     for kid in kids:
+        st = _norm_style(kid.get("style"))
+        if st != mark_style:
+            continue
         seg = kid["text"].strip()
+        if not seg:
+            continue
         off = find_occurrence(text, seg, kid["start"])
         if off < 0:
             continue
-        emo = cfg["underline_emoji"].get(kid["color"], "")
-        marks.append((off, off + len(seg), emo))
+        dot = highlight_dot_for(st, kid.get("color"))
+        marks.append((off, off + len(seg), dot))
     marks.sort(reverse=True)
-    for s, e, emo in marks:
-        text = text[:s] + mark_wrap(f"{emo}{text[s:e]}", cfg) + text[e:]
+    for s, e, dot in marks:
+        text = text[:s] + "==" + dot + text[s:e] + "==" + text[e:]
     return text
 
 
@@ -1821,7 +1972,7 @@ def _render_root_block(rec, kids, cfg):
     gap = max(0, int(cfg.get("para_gap", 1)))
     note_blank = bool(cfg.get("note_blank_line", False))
     preset = cfg.get("_preset") or cfg.get("tag_preset", "semantic")
-    names = cfg["tag_presets"].get(preset, {})
+    pmap = (cfg.get("tag_presets") or {}).get(preset) or (cfg.get("tag_presets") or {}).get("semantic") or {}
     use_ids = bool(cfg.get("block_ids", True))
 
     raw_text = (rec.get("text") or "").strip()
@@ -1838,7 +1989,7 @@ def _render_root_block(rec, kids, cfg):
             t = make_tag(t)
             if t and t not in tags:
                 tags.append(t)
-    ctag = names.get(rec["color"], "")
+    ctag = semantic_tag_for(pmap, rec.get("style"), rec.get("color"), cfg.get("color_style", "background"))
     if ctag:
         tags = ([ctag] + tags) if cfg.get("tag_order") == "color_first" else (tags + [ctag])
 
@@ -3031,13 +3182,25 @@ def _mix(a, b, t):
         max(0, min(255, round(x + (y - x) * t))) for x, y in zip(ra, rb))
 
 
+def _rel_lum(hexv):
+    def ch(v):
+        x = v / 255.0
+        return x / 12.92 if x <= 0.03928 else ((x + 0.055) / 1.055) ** 2.4
+    r, g, b = _rgb(hexv)
+    return 0.2126 * ch(r) + 0.7152 * ch(g) + 0.0722 * ch(b)
+
+
 def _swatch(hexv):
-    """没登记过的色号也能出 CSS：按亮度自动加深/提亮"""
+    """没登记过的色号也能出 CSS：按亮度自动加深/提亮（色槽颜色本身就是字体颜色基准）"""
     v = (hexv or "").strip().upper()
     if v in CSS_SWATCH:
         return CSS_SWATCH[v]
-    return (_mix(v, "#000000", 0.55), v,
-            _mix(v, "#000000", 0.62), _mix(v, "#FFFFFF", 0.35))
+    lum = _rel_lum(v)
+    light = _mix(v, "#000000", 0.55) if lum > 0.45 else v
+    dark = _mix(v, "#FFFFFF", 0.35) if lum < 0.45 else v
+    chip_bg = _mix(v, "#FFFFFF", 0.8)
+    chip_fg = _mix(v, "#000000", 0.62) if lum > 0.45 else v
+    return (light, chip_bg, chip_fg, dark)
 
 
 def _tag_class_variants(tag):
@@ -3098,12 +3261,16 @@ def _chip_sels(tag):
 def build_tag_css(cfg):
     """按 tag_presets 生成整段标签染色规则（浅色 + 深色 + 胶囊）"""
     by_hex = {}
-    for pname, mapping in (cfg.get("tag_presets") or {}).items():
-        for hexv, tag in (mapping or {}).items():
-            tag = (tag or "").strip()
-            if not tag:
+    for pname, preset in (cfg.get("tag_presets") or {}).items():
+        for slot in TAG_SLOT_KEYS:
+            sl = (preset or {}).get(slot) or {}
+            hexv = str(sl.get("color") or "").strip().upper()
+            tag = str(sl.get("label") or "").strip()
+            if not tag or not hexv:
                 continue
-            by_hex.setdefault(hexn(hexv), []).append((tag, pname))
+            bucket = by_hex.setdefault(hexv, [])
+            if (tag, pname) not in bucket:
+                bucket.append((tag, pname))
 
     lines = [AUTO_BEGIN,
              "/* 想换颜色/标签名：改 koodo2ob.json 的 tag_presets，再跑一次脚本 */",

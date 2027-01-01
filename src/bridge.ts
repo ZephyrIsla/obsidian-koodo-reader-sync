@@ -245,6 +245,8 @@ export class KoodoBridge {
       trash_mode: s.trashMode,
       tag_preset: s.tagPreset,
       tag_presets: s.tagPresets,
+      color_style: s.colorStyle,
+      mark_style: s.markStyle,
     };
     const p = path.join(this.env.pluginDir, 'bridge-config.json');
     fs.mkdirSync(path.dirname(p), { recursive: true });
