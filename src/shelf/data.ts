@@ -6,8 +6,13 @@ export type StatusFilter = 'all' | BookStatus;
 export type SortKey = ShelfSortKey;
 export type SortOrder = ShelfSortOrder;
 export type { ShelfViewMode };
-/** 我的笔记 / 我的高亮 是独立的 Koodo 风格列表页；全部图书 / 书架才是书籍视图 */
-export type ShelfNav = { type: 'all' } | { type: 'highlights' } | { type: 'notes' } | { type: 'shelf'; name: string };
+/** 我的笔记 / 我的高亮 / 我的标注（汇总）是独立的 Koodo 风格列表页；全部图书 / 书架才是书籍视图 */
+export type ShelfNav =
+  | { type: 'all' }
+  | { type: 'annotations' }
+  | { type: 'highlights' }
+  | { type: 'notes' }
+  | { type: 'shelf'; name: string };
 
 export interface ShelfBook extends CatalogBook {
   key: string;
@@ -53,6 +58,8 @@ export interface ShelfNavCounts {
   highlights: number;
   /** 带批注（写了笔记）的书 */
   notes: number;
+  /** 我的标注 = 高亮 + 笔记汇总条数（面板里显示的全部条目） */
+  annotations: number;
   /** 只包含至少有一本带标注书的 Koodo 书架，顺序跟 Koodo 一致 */
   shelves: Array<{ name: string; count: number; total: number }>;
 }
@@ -156,7 +163,7 @@ export function navCounts(cat: ShelfCatalog): ShelfNavCounts {
     if (count <= 0) continue;
     shelves.push({ name: s.name, count, total: Math.max(s.total || 0, count) });
   }
-  return { all: bookCount, highlights, notes, shelves };
+  return { all: bookCount, highlights, notes, annotations: highlights + notes, shelves };
 }
 
 /** 书在书架上的状态（决定状态标签与筛选归类） */
@@ -178,6 +185,7 @@ export function progressText(progress: number): string {
 function matchesNav(book: ShelfBook, nav: ShelfNav): boolean {
   // 全部图书 = 有高亮或笔记的书（不是 Koodo 书库里的全部 910 本）
   if (nav.type === 'all') return annotated(book);
+  if (nav.type === 'annotations') return annotated(book);
   if (nav.type === 'highlights') return annotated(book);
   if (nav.type === 'notes') return (book.annotations || 0) > 0;
   return (book.shelves || []).includes(nav.name);

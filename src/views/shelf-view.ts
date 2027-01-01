@@ -17,7 +17,7 @@ import {
   type SortKey,
   type StatusFilter,
 } from '../shelf/data';
-import type { NoteKind } from '../notes/data';
+import type { NoteFilterKind } from '../notes/data';
 import { NotesPage } from './notes-page';
 import { BookDetailPage } from './book-detail-page';
 import { createSearchBox } from '../ui/search-box';
@@ -161,8 +161,9 @@ export class ShelfView extends ItemView {
     this.renderMode();
   }
 
-  /** 我的笔记 / 我的高亮 → Koodo 风格笔记页；其余 → 书架书籍视图 */
-  private notesKind(): NoteKind | null {
+  /** 我的标注 / 我的笔记 / 我的高亮 → Koodo 风格笔记页；其余 → 书架书籍视图 */
+  private notesKind(): NoteFilterKind | null {
+    if (this.ui.nav.type === 'annotations') return 'all';
     if (this.ui.nav.type === 'highlights') return 'highlight';
     if (this.ui.nav.type === 'notes') return 'note';
     return null;
@@ -390,7 +391,7 @@ export class ShelfView extends ItemView {
     if (!sb) return;
     sb.empty();
     const cat = this.catalog;
-    const counts = cat ? navCounts(cat) : { all: 0, highlights: 0, notes: 0, shelves: [] };
+    const counts = cat ? navCounts(cat) : { all: 0, highlights: 0, notes: 0, annotations: 0, shelves: [] };
     const nav = this.ui.nav;
 
     sb.createDiv({ cls: 'koodo-sb-title', text: this.t('shelf.title') });
@@ -404,11 +405,16 @@ export class ShelfView extends ItemView {
       return item;
     };
 
-    // 顺序跟 Koodo 侧边栏一致：全部图书 → 我的笔记 → 我的高亮 → 我的书架
+    // 顺序：全部图书 → 我的标注（高亮+笔记汇总）→ 我的笔记 → 我的高亮 → 我的书架
     // （我们的书架不做收藏功能，不显示「我的喜爱」）
     addItem(this.t('shelf.nav.all'), counts.all, nav.type === 'all', '', () => {
       this.setNav({ type: 'all' });
     });
+    if (counts.annotations > 0) {
+      addItem(this.t('shelf.nav.annotations'), counts.annotations, nav.type === 'annotations', '', () => {
+        this.setNav({ type: 'annotations' });
+      });
+    }
     if (counts.notes > 0) {
       addItem(this.t('shelf.nav.notes'), counts.notes, nav.type === 'notes', '', () => {
         this.setNav({ type: 'notes' });
@@ -439,6 +445,7 @@ export class ShelfView extends ItemView {
   private navStillValid(nav: ShelfNav, cat: ShelfCatalog): boolean {
     const counts = navCounts(cat);
     if (nav.type === 'all') return counts.all > 0;
+    if (nav.type === 'annotations') return counts.annotations > 0;
     if (nav.type === 'highlights') return counts.highlights > 0;
     if (nav.type === 'notes') return counts.notes > 0;
     return counts.shelves.some((s) => s.name === nav.name);

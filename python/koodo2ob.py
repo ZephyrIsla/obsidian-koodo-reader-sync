@@ -20,6 +20,7 @@ koodo2ob —— 把 Koodo Reader 导出的 JSON 变成 Obsidian 章节笔记
 
 import argparse
 import bisect
+import hashlib
 import html as _html
 import json
 import os
@@ -811,7 +812,7 @@ def _headings_from_text(raw, text):
 def find_book_file(book_dir, key, hint=""):
     """先找 Koodo 书库目录 <bookKey>.<ext>；没有就从 hint（books.db 里记的原书路径）找"""
     if book_dir and os.path.isdir(book_dir):
-        for ext in (".epub", ".pdf", ".mobi", ".azw3", ".txt"):
+        for ext in (".epub", ".pdf", ".mobi", ".azw3", ".azw", ".txt"):
             p = os.path.join(book_dir, key + ext)
             if os.path.exists(p):
                 return p
@@ -1493,8 +1494,60 @@ def load_pdf_toc(path):
             "path": path, "from": "pdf"}
 
 
+def _cache_dir():
+    """mobi/azw3 转 epub 的缓存目录（跨进程复用）。
+
+    calibre-debug 会把 tempfile.gettempdir() 指到「本次运行专属」的临时目录
+    （如 ...\\Temp\\calibre-xxxx，进程退出即删），拿它当缓存目录等于每次都要重转；
+    这里直接读环境变量里的系统临时目录（TEMP/TMP/TMPDIR）。
+    """
+    base = ""
+    for k in ("TEMP", "TMP", "TMPDIR"):
+        v = os.environ.get(k) or ""
+        if not v or not os.path.isdir(v):
+            continue
+        nm = os.path.basename(os.path.normpath(v)).lower()
+        if nm.startswith("calibre"):      # Calibre 自己改过的单次运行临时目录，不能用来缓存
+            continue
+        base = v
+        break
+    if not base:
+        base = os.path.join(os.path.expanduser("~"), ".cache")
+    return os.path.join(base, "koodo2ob-cache")
+
+
+def _cache_prune(cdir, keep_name, max_age_days=30, max_bytes=800 * 1024 * 1024):
+    """清理转换缓存：超过 max_age_days 的删掉；总大小超过 max_bytes 时从最旧的开始删（保留当前文件）。"""
+    try:
+        items = []
+        total = 0
+        for fn in os.listdir(cdir):
+            fp = os.path.join(cdir, fn)
+            try:
+                st = os.stat(fp)
+            except OSError:
+                continue
+            if not os.path.isfile(fp):
+                continue
+            items.append((st.st_mtime, st.st_size, fn))
+            total += st.st_size
+        items.sort()                      # 旧的在前
+        now = time.time()
+        for mt, size, fn in items:
+            if fn == keep_name:
+                continue
+            if now - mt > max_age_days * 86400 or total > max_bytes:
+                try:
+                    os.remove(os.path.join(cdir, fn))
+                    total -= size
+                except OSError:
+                    pass
+    except OSError:
+        pass
+
+
 def convert_to_epub(path):
-    """mobi / azw3 → 临时目录里的 epub（按大小+时间缓存），不碰 Koodo 书库"""
+    """mobi / azw3 → 缓存目录里的 epub（按路径+大小+修改时间缓存），不碰 Koodo 书库"""
     exe = calibre_tool("ebook-convert")
     if not exe:
         print("[!] 没找到 Calibre 的 ebook-convert，mobi/azw3 读不了目录")
@@ -1503,26 +1556,49 @@ def convert_to_epub(path):
         st = os.stat(path)
     except OSError:
         return None
-    cdir = os.path.join(tempfile.gettempdir(), "koodo2ob-cache")
+    cdir = _cache_dir()
     try:
         os.makedirs(cdir, exist_ok=True)
     except OSError:
         return None
-    stem = os.path.splitext(os.path.basename(path))[0]
-    out = os.path.join(cdir, f"{stem}-{st.st_size}-{int(st.st_mtime)}.epub")
+    tag = hashlib.sha1(os.path.abspath(path).encode("utf-8", "replace")).hexdigest()[:10]
+    name = f"k-{tag}-{st.st_size}-{int(st.st_mtime)}.epub"
+    out = os.path.join(cdir, name)
     if os.path.exists(out) and zipfile.is_zipfile(out):
         return out
+    # 先写临时文件，成功后再原子改名（两个进程同时转换同一本也不会互相写坏）
+    tmp = os.path.join(cdir, f".tmp-{tag}-{os.getpid()}-{int(time.time() * 1000)}.epub")
     try:
-        r = subprocess.run([exe, path, out], stdout=subprocess.DEVNULL,
-                           stderr=subprocess.PIPE, timeout=600,
+        r = subprocess.run([exe, path, tmp], stdout=subprocess.DEVNULL,
+                           stderr=subprocess.PIPE, stdin=subprocess.DEVNULL, timeout=600,
                            creationflags=_no_window())
     except Exception as e:
         print(f"[!] 转 epub 失败（{os.path.basename(path)}）：{e}")
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
         return None
-    if r.returncode != 0 or not os.path.exists(out) or not zipfile.is_zipfile(out):
+    if r.returncode != 0 or not os.path.exists(tmp) or not zipfile.is_zipfile(tmp):
         print(f"[!] 转 epub 失败（{os.path.basename(path)}）："
               f"{r.stderr.decode('utf-8', 'ignore')[:160]}")
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
         return None
+    try:
+        os.replace(tmp, out)
+    except OSError:
+        # 改名失败（如另一进程刚写好同名文件 / 杀软占用）：缓存已存在就用缓存，否则退回临时文件
+        if os.path.exists(out) and zipfile.is_zipfile(out):
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+            return out
+        return tmp if os.path.exists(tmp) else None
+    _cache_prune(cdir, name)
     return out
 
 
@@ -1624,10 +1700,14 @@ def load_toc(book_dir, key, hint=""):
         return load_epub_toc(path)
     if low.endswith(".pdf"):
         return load_pdf_toc(path)
-    if low.endswith((".mobi", ".azw3")):
+    if low.endswith((".mobi", ".azw3", ".azw")):
         ep = convert_to_epub(path)
         if ep:
-            return load_epub_toc(ep)
+            toc = load_epub_toc(ep)
+            if toc:
+                # 转换出来的 EPUB 文档编号与 Koodo 读到的不一致：落位时允许按正文全文找
+                toc["converted"] = True
+            return toc
         return None
     return None
 
@@ -1649,6 +1729,56 @@ def build_nodes(toc):
     return roots, flat
 
 
+def _node_at(flat, by_doc, gkeys, nflat, doc, pos):
+    """(doc, pos) → 该文档里位置在它之前、最近的目录节点"""
+    nodes = by_doc.get(doc)
+    if nodes:
+        j = bisect.bisect_right(nodes, (pos, nflat)) - 1
+        if j >= 0:
+            return flat[nodes[j][1]]
+        jj = bisect.bisect_left(gkeys, (doc, -1, -1)) - 1
+        return flat[gkeys[jj][2]] if jj >= 0 else flat[0]
+    jj = bisect.bisect_right(gkeys, (doc, pos, nflat)) - 1
+    return flat[gkeys[jj][2]] if jj >= 0 else flat[0]
+
+
+def _find_text_any_doc(texts, needle, rec, flat, by_doc, gkeys, nflat, limit=8):
+    """在转换出来的 EPUB 全部文档里按正文文字找标注位置（文档编号与 Koodo 对不上时用）。
+
+    命中多处时优先挑「所在目录节点或其祖先标题 == Koodo 记录的 chapter」的那处；都不匹配取第一处。
+    """
+    probes = [needle]
+    if len(needle) > 12:
+        probes.append(needle[:12])
+    hits = []
+    for probe in probes:
+        if not probe:
+            continue
+        for di in sorted(texts):
+            i = texts[di].s.find(probe)
+            if i >= 0:
+                hits.append((di, texts[di].map[i]))
+                if len(hits) >= limit:
+                    break
+        if hits:
+            break
+    if not hits:
+        return None
+    if len(hits) == 1:
+        return hits[0]
+    ch = WS_RE.sub("", rec.get("chapter") or "").lower()
+    if ch:
+        for di, pos in hits:
+            cur = _node_at(flat, by_doc, gkeys, nflat, di, pos)
+            guard = 0
+            while cur is not None and guard < 50:
+                if WS_RE.sub("", cur.title or "").lower() == ch:
+                    return (di, pos)
+                cur = cur.parent
+                guard += 1
+    return hits[0]
+
+
 def assign_records(flat, toc, recs):
     """把每条标注挂到具体小节；返回 (命中数, 没落位的列表)
 
@@ -1656,6 +1786,9 @@ def assign_records(flat, toc, recs):
     同位置取最后一条（最深的那个小节）。标注在本文档第一条目录项之前 → 归
     上一个目录项；本文档没有目录项 → 按全局 (doc, pos) 找前驱。
     docCfi 比 chapterIndex 准（两者偶尔对不上），优先用 docCfi。
+
+    azw3 / mobi 是 ebook-convert 现转的临时 EPUB：Koodo 记录的 chapterDocIndex
+    是它自己解析的文档号，和转出来的 EPUB 文档编号对不上，直接按正文文字全文找。
     """
     texts = {di: _Norm(t) for di, t in toc["cache"].items()}
     by_doc = defaultdict(list)
@@ -1665,6 +1798,7 @@ def assign_records(flat, toc, recs):
         by_doc[d].sort()
     gkeys = sorted((n.doc, n.pos, idx) for idx, n in enumerate(flat))
     nflat = len(flat)
+    converted = bool(toc.get("converted"))
     hit, miss = 0, []
     for r in recs:
         needle = WS_RE.sub("", r["text"])
@@ -1672,37 +1806,30 @@ def assign_records(flat, toc, recs):
             miss.append(r)
             continue
         placed = None
-        orders = (r.get("docCfi"), r.get("chapterIndex"))
-        for di in orders:
-            if di in texts:
-                i = texts[di].s.find(needle)
-                if i >= 0:
-                    placed = (di, texts[di].map[i])
-                    break
-        if placed is None and len(needle) > 12:
-            short = needle[:12]
+        if converted:
+            placed = _find_text_any_doc(texts, needle, r, flat, by_doc, gkeys, nflat)
+        else:
+            orders = (r.get("docCfi"), r.get("chapterIndex"))
             for di in orders:
                 if di in texts:
-                    i = texts[di].s.find(short)
+                    i = texts[di].s.find(needle)
                     if i >= 0:
                         placed = (di, texts[di].map[i])
                         break
+            if placed is None and len(needle) > 12:
+                short = needle[:12]
+                for di in orders:
+                    if di in texts:
+                        i = texts[di].s.find(short)
+                        if i >= 0:
+                            placed = (di, texts[di].map[i])
+                            break
         if placed is None:
             miss.append(r)
             continue
         doc, pos = placed
         r["_doc"] = doc
-        nodes = by_doc.get(doc)
-        if nodes:
-            j = bisect.bisect_right(nodes, (pos, nflat)) - 1
-            if j >= 0:
-                node = flat[nodes[j][1]]
-            else:
-                jj = bisect.bisect_left(gkeys, (doc, -1, -1)) - 1
-                node = flat[gkeys[jj][2]] if jj >= 0 else flat[0]
-        else:
-            jj = bisect.bisect_right(gkeys, (doc, pos, nflat)) - 1
-            node = flat[gkeys[jj][2]] if jj >= 0 else flat[0]
+        node = _node_at(flat, by_doc, gkeys, nflat, doc, pos)
         node.recs.append(r)
         hit += 1
     return hit, miss
@@ -2613,7 +2740,14 @@ def prepare_book(books, names, bk, cfg):
                     by_ch.setdefault(WS_RE.sub("", n.title).lower(), n)
                 for r in miss:
                     key = WS_RE.sub("", (r["chapter"] or "")).lower()
-                    tgt = by_ch.get(key) or flat[0]
+                    tgt = by_ch.get(key)
+                    if tgt is None and key:
+                        # 章名只是标题前半段（Koodo「第一章」vs 目录「第一章 前往斯泰尔斯」）：唯一命中才用
+                        pref = [n for n in flat if WS_RE.sub("", n.title).lower().startswith(key)]
+                        if len(pref) == 1:
+                            tgt = pref[0]
+                    if tgt is None:
+                        tgt = flat[0]
                     tgt.recs.append(r)
             number_nodes(roots)
             index_nodes(roots)

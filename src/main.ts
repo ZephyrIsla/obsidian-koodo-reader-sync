@@ -377,10 +377,10 @@ export default class KoodoSyncPlugin extends Plugin {
     });
   }
 
-  /** 单本书的目录树（含每节高亮/批注数与 state 里保存的颗粒度计划） */
+  /** 单本书的目录树（含每节高亮/批注数与 state 里保存的颗粒度计划）；mobi/azw3 首次转换可能要几十秒 */
   async fetchToc(key: string): Promise<TocResponse> {
     return await this.bridge.call<TocResponse>(['--toc', '--key', key, '--state', this.statePath()], {
-      timeoutMs: 120000,
+      timeoutMs: 180000,
     });
   }
 

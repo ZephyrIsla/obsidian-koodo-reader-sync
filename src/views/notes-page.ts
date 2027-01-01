@@ -22,8 +22,8 @@ import {
   bookFilterList,
   filterNotes,
   formatNoteTime,
+  type NoteFilterKind,
   type NoteItem,
-  type NoteKind,
   type NoteSortOrder,
   type NotesData,
   type TagState,
@@ -47,7 +47,7 @@ export interface NotesPageOptions {
 }
 
 /**
- * 「我的高亮 / 我的笔记」页面（Koodo 风格卡片列表）。
+ * 「我的标注 / 我的高亮 / 我的笔记」页面（Koodo 风格卡片列表）。
  * 复用书架的左侧导航；主区：
  *   - 顶部：搜索、时间正序/倒序、按图书筛选开关、刷新、标签1 + 标签2 两组可多选标签
  *   - 左侧自动弹出的图书筛选面板（竖排书名，顺序跟随书架全局排序，顶部「全部高亮 / 全部笔记」）
@@ -67,7 +67,7 @@ export class NotesPage {
   private colHeights: number[] = [];
   private loadMoreEl: HTMLButtonElement | null = null;
 
-  private kind: NoteKind | null = null;
+  private kind: NoteFilterKind | null = null;
   private mounted = false;
   private data: NotesData | null = null;
   private loading = false;
@@ -146,7 +146,7 @@ export class NotesPage {
     else if (data) {
       const seenB = new Set<string>();
       for (const n of data.notes) {
-        if (n.kind !== this.kind) continue;
+        if (this.kind !== 'all' && n.kind !== this.kind) continue;
         if (seenB.has(n.bookKey)) continue;
         seenB.add(n.bookKey);
         keys.push(n.bookKey);
@@ -166,8 +166,8 @@ export class NotesPage {
 
   // ------------------------------------------------------------ 生命周期
 
-  /** 切换到高亮/笔记页；kind 变化时重置筛选与分页（每次打开自动弹出图书面板） */
-  show(kind: NoteKind, toolbarEl: HTMLElement, contentEl: HTMLElement): void {
+  /** 切换到 标注/高亮/笔记 页；kind 变化时重置筛选与分页（每次打开自动弹出图书面板） */
+  show(kind: NoteFilterKind, toolbarEl: HTMLElement, contentEl: HTMLElement): void {
     if (this.kind !== kind || !this.mounted) {
       this.kind = kind;
       this.query = '';
@@ -261,9 +261,11 @@ export class NotesPage {
     bar.addClass('koodo-notes-toolbar-bar');
 
     const top = bar.createDiv({ cls: 'koodo-notes-top' });
+    const searchKey: MessageKey =
+      kind === 'note' ? 'notes.search.note' : kind === 'highlight' ? 'notes.search.highlight' : 'notes.search.all';
     createSearchBox(top, {
       inputClass: 'koodo-notes-search',
-      placeholder: this.t(kind === 'note' ? 'notes.search.note' : 'notes.search.highlight'),
+      placeholder: this.t(searchKey),
       clearTitle: this.t('search.clear'),
       value: this.query,
       onInput: (v) => {
@@ -689,7 +691,7 @@ export class NotesPage {
     this.scrollEl = scroll;
 
     if (!this.filtered.length) {
-      const noneAtAll = !this.data.notes.some((n) => n.kind === kind);
+      const noneAtAll = !this.data.notes.some((n) => kind === 'all' || n.kind === kind);
       scroll.createDiv({ cls: 'koodo-empty koodo-notes-empty', text: this.t(noneAtAll ? 'notes.empty.none' : 'notes.empty') });
       this.restorePanelScroll(shell);
       return;
@@ -858,7 +860,9 @@ export class NotesPage {
       cls: 'koodo-bookfilter-item koodo-bookfilter-all' + (!this.bookKey ? ' is-active' : ''),
       attr: { 'data-book': '' },
     });
-    all.createSpan({ cls: 'koodo-bookfilter-name', text: this.t(kind === 'note' ? 'notes.allNotes' : 'notes.allHighlights') });
+    const allKey: MessageKey =
+      kind === 'note' ? 'notes.allNotes' : kind === 'highlight' ? 'notes.allHighlights' : 'notes.allAnnotations';
+    all.createSpan({ cls: 'koodo-bookfilter-name', text: this.t(allKey) });
     all.createSpan({ cls: 'koodo-bookfilter-count', text: String(total) });
     all.addEventListener('click', () => {
       if (!this.bookKey && !this.chapterPanelOpen) return;

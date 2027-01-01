@@ -1,6 +1,8 @@
 import { compareName } from '../shelf/data';
 
 export type NoteKind = 'highlight' | 'note';
+/** 面板视图：我的高亮 / 我的笔记，或 'all' = 我的标注（两者汇总） */
+export type NoteFilterKind = NoteKind | 'all';
 export type NoteSortOrder = 'asc' | 'desc';
 
 /** 一条来自 notes.db 的高亮 / 批注（由 bridge --notes 返回） */
@@ -30,7 +32,8 @@ export interface NotesData {
 export type TagState = 'none' | 'include' | 'exclude';
 
 export interface NotesFilter {
-  kind: NoteKind;
+  /** 'all' = 不限高亮 / 笔记（我的标注） */
+  kind: NoteFilterKind;
   bookKey: string;
   query: string;
   /** 语义标签（标签预设）里被选为“包含 / 排除”的标签名 */
@@ -130,11 +133,11 @@ export function normalizeNotesResponse(raw: any): NotesData {
   return { notes, koodoTags };
 }
 
-/** 某本书 / 某个 kind 的条目数（未应用搜索、标签过滤） */
-export function notesBookCounts(notes: NoteItem[], kind: NoteKind): Map<string, number> {
+/** 某本书 / 某个 kind 的条目数（未应用搜索、标签过滤）；kind='all' 统计全部标注 */
+export function notesBookCounts(notes: NoteItem[], kind: NoteFilterKind): Map<string, number> {
   const map = new Map<string, number>();
   for (const n of notes) {
-    if (n.kind !== kind) continue;
+    if (kind !== 'all' && n.kind !== kind) continue;
     map.set(n.bookKey, (map.get(n.bookKey) || 0) + 1);
   }
   return map;
@@ -146,7 +149,7 @@ export function notesBookCounts(notes: NoteItem[], kind: NoteKind): Map<string, 
  */
 export function bookFilterList(
   notes: NoteItem[],
-  kind: NoteKind,
+  kind: NoteFilterKind,
   orderedBooks: Array<{ key: string; name: string }>
 ): NoteBookEntry[] {
   const counts = notesBookCounts(notes, kind);
@@ -161,7 +164,8 @@ export function bookFilterList(
   const extras: NoteBookEntry[] = [];
   const seen = new Set<string>();
   for (const n of notes) {
-    if (n.kind !== kind || used.has(n.bookKey) || seen.has(n.bookKey)) continue;
+    if (kind !== 'all' && n.kind !== kind) continue;
+    if (used.has(n.bookKey) || seen.has(n.bookKey)) continue;
     seen.add(n.bookKey);
     extras.push({ key: n.bookKey, name: n.bookName, count: counts.get(n.bookKey) || 0 });
   }
@@ -191,7 +195,7 @@ export function filterNotes(notes: NoteItem[], f: NotesFilter): NoteItem[] {
   const kooExc = new Set((f.koodoExclude || []).filter(Boolean));
   const out: NoteItem[] = [];
   for (const n of notes) {
-    if (n.kind !== f.kind) continue;
+    if (f.kind !== 'all' && n.kind !== f.kind) continue;
     if (f.bookKey && n.bookKey !== f.bookKey) continue;
     const sem = f.semanticOf ? f.semanticOf(n) : '';
     if (semExc.size && semExc.has(sem)) continue;
