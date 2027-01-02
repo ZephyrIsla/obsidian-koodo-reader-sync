@@ -2486,10 +2486,16 @@ def subtree_blocks(node, cfg, base_level):
     return blocks, count, tags
 
 
+# 同级节点（same 列表里除自己外的其它同级文件）超过这个数就不写 same：
+# Breadcrumbs 矩阵图里同一层的边会太多、累积之后节点/边也过多
+SAME_MAX_SIBLINGS = 8
+
+
 def file_neighbors(picked):
     """算 same / next 两组邻居（只算 picked 里成了文件的节点）。
 
-    - same：同层级文件（同一个「最近的文件祖先」下的其它文件，按树顺序，不含自己）
+    - same：同层级文件（同一个「最近的文件父节点」下的其它文件，按树顺序，不含自己）；
+      同级节点超过 SAME_MAX_SIBLINGS 个（> 8）时整条 same 留空（模板里整行省略）；next 不受影响
     - next：先放「下一级的第一个文件」（该节点下面最近的第一个文件），再放「同层级的下一个文件」
     返回 ({id(node): [node...]}, {id(node): [node...]})
     """
@@ -2516,7 +2522,8 @@ def file_neighbors(picked):
             nxt.append(kids[0])                 # 1) 下一级的第一个文件
         if i + 1 < len(sibs):
             nxt.append(sibs[i + 1])             # 2) 同层级的下一个文件
-        same_map[id(n)] = [x for x in sibs if x is not n]
+        peers = [x for x in sibs if x is not n]
+        same_map[id(n)] = peers if len(peers) <= SAME_MAX_SIBLINGS else []
         next_map[id(n)] = nxt
     return same_map, next_map
 
