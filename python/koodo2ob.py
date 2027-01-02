@@ -2016,27 +2016,112 @@ def _walk_idx(n, flat):
 
 # ---------------------------------------------------------------- 二次高亮
 
+# 一次 / 二次 / 三次标注的默认样式顺序：同区间叠层时按这个决定外→内（背景高亮最外，波浪线最内）
+_STYLE_RANK = {"background": 0, "underline": 1, "wavy": 2, "strikethrough": 3}
+
+
+def style_roles(cfg):
+    """三层标注角色：1=字体颜色（块级语义标签，不包内联符号）/ 2=Obsidian 高亮 ==圆点…== / 3=加粗 **…**。
+
+    默认 color_style=background → 1，mark_style=underline → 2，剩下的 wavy → 3（暂定固定：波浪线=三次标注=加粗）。
+    """
+    valid = ("background", "underline", "wavy")
+    l1 = str(cfg.get("color_style") or "background").lower()
+    l2 = str(cfg.get("mark_style") or "underline").lower()
+    l1 = l1 if l1 in valid else ""
+    l2 = l2 if l2 in valid else ""
+    used = {x for x in (l1, l2) if x}
+    rest = [x for x in ("wavy", "underline", "background") if x not in used]
+    l3 = rest[0] if rest else "wavy"
+    return l1, l2, l3
+
+
+def layer_of(style, cfg):
+    """该样式对应的叠加层级：1/2/3，其它（删除线等）返回 0（不参与叠加包装）。"""
+    st = _norm_style(style)
+    l1, l2, l3 = style_roles(cfg)
+    if st == l3:
+        return 3
+    if st == l2:
+        return 2
+    if st == l1:
+        return 1
+    return 0
+
+
+def _valid_span(r):
+    s, e = r.get("start"), r.get("end")
+    return isinstance(s, int) and isinstance(e, int) and e > s
+
+
+def _same_doc(a, b):
+    da, db = a.get("_doc"), b.get("_doc")
+    return not (da is not None and db is not None and da != db)
+
+
 def contains(a, b):
+    """a 是否包住 b（b 是 a 的子/孙级叠加标注）。
+
+    优先用 range.characterRange 的字符偏移判断（同一文档内绝对偏移）；
+    同区间但样式不同按层级 背景高亮→横线→波浪线 排外→内；同区间同样式视为重复记录、互不包含。
+    没有有效 offset 的旧记录退回「文本互相包含」的旧判断。
+    """
     if a is b:
         return False
-    # 不同文档的 characterRange 各算各的，不能直接比大小
-    da, db = a.get("_doc"), b.get("_doc")
-    if da is not None and db is not None and da != db:
+    if not _same_doc(a, b):
         return False
-    if (a["end"] - a["start"]) <= (b["end"] - b["start"]):
+    at = (a.get("text") or "").strip()
+    bt = (b.get("text") or "").strip()
+    if _valid_span(a) and _valid_span(b):
+        sa, ea = a["start"], a["end"]
+        sb, eb = b["start"], b["end"]
+        la, lb = ea - sa, eb - sb
+        if la == lb:
+            if sa != sb or ea != eb:
+                return False
+            if _norm_style(a.get("style")) == _norm_style(b.get("style")):
+                return False
+            if len(bt) < 2:
+                return False
+            if at and bt and bt not in at and at not in bt:
+                return False
+            ra = _STYLE_RANK.get(_norm_style(a.get("style")), 9)
+            rb = _STYLE_RANK.get(_norm_style(b.get("style")), 9)
+            if ra == rb:
+                return str(a.get("key") or "") < str(b.get("key") or "")
+            return ra < rb
+        if la < lb:
+            return False
+        if not (sa <= sb and eb <= ea):
+            return False
+        if len(bt) < 2 or bt == at:
+            return False
+        return bt in at
+    # 旧记录：没有有效 range 时沿用文本包含判断
+    if (a.get("end", 0) - a.get("start", 0)) <= (b.get("end", 0) - b.get("start", 0)):
         return False
     if not (a["start"] - TOL <= b["start"] and b["end"] <= a["end"] + TOL):
         return False
-    bt = b["text"].strip()
-    return len(bt) >= 2 and bt in a["text"] and bt != a["text"].strip()
+    return len(bt) >= 2 and bt in at and bt != at
 
 
 def build_tree(recs):
+    """按包含关系把标注组织成多叉树（支持任意层级的叠加标注）。返回 (roots, children)。
+
+    children: {父 key: [直接子标注]}；孙级及更深在各自父下面，用 descendant_recs 取全部后代。
+    """
     parent_of = {}
     for b in recs:
-        cands = [a for a in recs if contains(a, b)]
+        cands = [a for a in recs if a is not b and contains(a, b)]
         if cands:
-            parent_of[b["key"]] = min(cands, key=lambda a: a["end"] - a["start"])
+            parent_of[b["key"]] = min(
+                cands,
+                key=lambda a: (
+                    (a.get("end", 0) - a.get("start", 0)),
+                    -_STYLE_RANK.get(_norm_style(a.get("style")), 9) if _valid_span(a) else 0,
+                    -len(str(a.get("key") or "")),
+                ),
+            )
     children = defaultdict(list)
     for b in recs:
         p = parent_of.get(b["key"])
@@ -2044,6 +2129,17 @@ def build_tree(recs):
             children[p["key"]].append(b)
     roots = [r for r in recs if r["key"] not in parent_of]
     return roots, children
+
+
+def descendant_recs(children, root_key):
+    """children 映射里 root_key 的全部后代标注（含孙级及更深），按阅读顺序（start, end）。"""
+    out, stack = [], list(children.get(root_key, []))
+    while stack:
+        x = stack.pop(0)
+        out.append(x)
+        stack = list(children.get(x.get("key"), [])) + stack
+    out.sort(key=lambda r: (r.get("start", 0), r.get("end", 0)))
+    return out
 
 
 def find_occurrence(hay, needle, approx):
@@ -2063,30 +2159,105 @@ def mark_wrap(s, cfg):
     return f"=={s}=="
 
 
-def wrap_highlights(text, kids, cfg):
-    """二次标注（kids）：只有样式命中 mark_style 的才包成 Obsidian 原生高亮 =={彩色圆点}文字==。
-    - 背景高亮系的 kids：红🔴 / 黄🟡 / 绿🟢 / 蓝🔵
-    - 下划线 / 波浪线系：红🔴 / 橙🟠 / 绿🟢 / 蓝🔵
-    只用原生 ==（不用 <mark>，源码保持干净），颜色由 Obsidian 的彩色高亮圆点语法决定。
+def _kid_offsets(base, root, kid, root_spot=0):
+    """把子/孙标注的绝对 characterRange 换成本段引文里的局部区间 (s, e)；换算不准就用文本查找兜底。"""
+    seg = (kid.get("text") or "").strip()
+    if not seg or not base:
+        return None
+    L = len(base)
+    ds, de = kid.get("start"), kid.get("end")
+    rs = root.get("start")
+    if isinstance(ds, int) and isinstance(de, int) and isinstance(rs, int) and de > ds:
+        ls, le = ds - rs - root_spot, de - rs - root_spot
+        if 0 <= ls < le <= L:
+            piece = base[ls:le]
+            if piece == seg or piece.strip() == seg:
+                return ls, le
+        approx = ls
+    else:
+        approx = 0
+    off = find_occurrence(base, seg, approx)
+    if off < 0:
+        return None
+    return off, off + len(seg)
+
+
+def wrap_annotations(text, rec, kids, cfg):
+    """把一条主标注的引文按叠加层级套上内联符号（支持三次及更深层叠）。
+
+    角色（style_roles）：1=字体颜色（块级语义标签，引文本身不包内联符号）；2=Obsidian 高亮 ==圆点…==；3=加粗 **…**。
+    默认：背景高亮 > 横线 > 波浪线 = 字体颜色（整块） > 二次高亮 == == > 三次加粗 ** **。
+    子/孙标注按 characterRange 相对主标注的局部偏移切段，边界扫描保证嵌套正确、部分交叠也能拆成合法 Markdown。
+    孤立的横线 / 波浪线主标注（自己就是最外层）：整段引文包一层 ==圆点…== / **…**。
     """
-    mark_style = str(cfg.get("mark_style") or "underline").lower()
-    marks = []
-    for kid in kids:
-        st = _norm_style(kid.get("style"))
-        if st != mark_style:
+    if not text:
+        return text
+    L = len(text)
+    l1, l2, l3 = style_roles(cfg)
+    root_style = _norm_style(rec.get("style"))
+    root_layer = layer_of(root_style, cfg)
+    spans = []
+    # 主标注自己是二次/三次（没有更高一层的父标注）：整段套壳
+    if root_layer == 2 and root_style != l1:
+        spans.append({"s": 0, "e": L, "level": 2, "dot": highlight_dot_for(root_style, rec.get("color")), "root": True})
+    elif root_layer == 3 and root_style != l1:
+        spans.append({"s": 0, "e": L, "level": 3, "dot": "", "root": True})
+    raw = rec.get("text") or ""
+    root_spot = raw.find(text) if raw else 0
+    if root_spot < 0:
+        root_spot = 0
+    for kid in kids or []:
+        lv = layer_of(kid.get("style"), cfg)
+        if lv not in (2, 3):
+            continue                                # 一次标注（字体颜色）是块级标签，不包内联符号
+        off = _kid_offsets(text, rec, kid, root_spot)
+        if not off:
             continue
-        seg = kid["text"].strip()
-        if not seg:
+        s, e = off
+        spans.append({
+            "s": s, "e": e, "level": lv,
+            "dot": highlight_dot_for(kid.get("style"), kid.get("color")) if lv == 2 else "",
+            "root": False,
+        })
+    if not spans:
+        return text
+    # 同层去重叠：只保留最外层（先开始、跨度大、root 优先）；同层嵌套/交叠的内层忽略，避免 Invalid 的 ==a==b==
+    by_level = {2: [], 3: []}
+    for sp in sorted(spans, key=lambda x: (x["s"], -x["e"], 0 if x.get("root") else 1)):
+        arr = by_level[sp["level"]]
+        if any(not (sp["e"] <= q["s"] or sp["s"] >= q["e"]) for q in arr):
             continue
-        off = find_occurrence(text, seg, kid["start"])
-        if off < 0:
+        if arr and arr[-1]["e"] == sp["s"] and arr[-1]["dot"] == sp["dot"]:
+            arr[-1]["e"] = sp["e"]           # 相邻且包装相同：合并，避免 ==a====b==
+        else:
+            arr.append(dict(sp))
+    active = by_level[2] + by_level[3]
+    if not active:
+        return text
+    pts = sorted({0, L} | {sp["s"] for sp in active} | {sp["e"] for sp in active})
+    out, cur = [], []
+    for i in range(len(pts) - 1):
+        a, b = pts[i], pts[i + 1]
+        if a >= b:
             continue
-        dot = highlight_dot_for(st, kid.get("color"))
-        marks.append((off, off + len(seg), dot))
-    marks.sort(reverse=True)
-    for s, e, dot in marks:
-        text = text[:s] + "==" + dot + text[s:e] + "==" + text[e:]
-    return text
+        stack = []
+        for lv in (2, 3):
+            for sp in by_level[lv]:
+                if sp["s"] <= a and b <= sp["e"]:
+                    stack.append((lv, sp["dot"]))
+                    break
+        k = 0
+        while k < len(cur) and k < len(stack) and cur[k] == stack[k]:
+            k += 1
+        for tok in reversed(cur[k:]):
+            out.append("==" if tok[0] == 2 else "**")
+        for tok in stack[k:]:
+            out.append(("==" + tok[1]) if tok[0] == 2 else "**")
+        out.append(text[a:b])
+        cur = stack
+    for tok in reversed(cur):
+        out.append("==" if tok[0] == 2 else "**")
+    return "".join(out)
 
 
 # ---------------------------------------------------------------- 渲染
@@ -2125,7 +2296,7 @@ def _render_root_block(rec, kids, cfg):
     use_ids = bool(cfg.get("block_ids", True))
 
     raw_text = (rec.get("text") or "").strip()
-    body = wrap_highlights(raw_text, kids, cfg) if raw_text else ""
+    body = wrap_annotations(raw_text, rec, kids, cfg) if raw_text else ""
     if body and cfg.get("escape_leading", True):
         body = escape_block_starts(body)
 
@@ -2171,11 +2342,6 @@ def _render_root_block(rec, kids, cfg):
     text = ""
     count = 0
     if body and notes:
-        # 孤立的二次高亮（父段没导出来）：整段包成高亮
-        if rec["style"] == "underline" and not rec["tag"]:
-            emo = cfg["underline_emoji"].get(rec["color"], "")
-            if not body.startswith("==") and not body.startswith("<mark>"):
-                body = mark_wrap(f"{emo}{body}", cfg)
         body_line = body + ((" " + tag_str) if tags else "")
         note_lines = [str(cfg.get("note_prefix") or "") + n for n in notes]
         if note_blank:
@@ -2190,10 +2356,6 @@ def _render_root_block(rec, kids, cfg):
             text = "\n".join([body_line] + note_lines)
         count = 1
     elif body:
-        if rec["style"] == "underline" and not rec["tag"]:
-            emo = cfg["underline_emoji"].get(rec["color"], "")
-            if not body.startswith("==") and not body.startswith("<mark>"):
-                body = mark_wrap(f"{emo}{body}", cfg)
         line = body + ((" " + tag_str) if tags else "")
         if id_tok:
             line = line.rstrip() + " " + id_tok
@@ -2226,7 +2388,7 @@ def render_records_ex(recs, cfg):
     gap = max(0, int(cfg.get("para_gap", 1)))
     out, count, seen_tags, copies = [], 0, [], {}
     for rec in roots:
-        kids = children.get(rec["key"], [])
+        kids = descendant_recs(children, rec["key"])
         text, c, tags, cp = _render_root_block(rec, kids, cfg)
         copies.update(cp)
         if not text:
@@ -2257,7 +2419,7 @@ def subtree_record_blocks(node, cfg, base_level, chain=None):
         roots, children = build_tree(node.recs)
         roots.sort(key=lambda r: (r["start"], r["end"]))
         for rec in roots:
-            kids = children.get(rec["key"], [])
+            kids = descendant_recs(children, rec["key"])
             text, _c, _tags, _cp = _render_root_block(rec, kids, cfg)
             if not text:
                 continue

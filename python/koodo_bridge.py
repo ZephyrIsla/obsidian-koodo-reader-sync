@@ -1438,16 +1438,14 @@ def cmd_job(args, cfg):
 
 
 def _root_for_key(recs, key):
-    """找到包含 key 的 root 标注（key 本身是 root，或者是它的二次高亮 kids）。"""
+    """找到包含 key 的 root 标注（key 本身是 root，或者是它的子/孙级叠加标注）。"""
     if not recs:
         return None, []
     roots, children = K.build_tree(recs)
     for r in roots:
-        if r.get("key") == key:
-            return r, children.get(r.get("key"), [])
-        for kid in children.get(r.get("key"), []):
-            if kid.get("key") == key:
-                return r, children.get(r.get("key"), [])
+        kids = K.descendant_recs(children, r.get("key"))
+        if r.get("key") == key or any(k.get("key") == key for k in kids):
+            return r, kids
     return None, []
 
 
